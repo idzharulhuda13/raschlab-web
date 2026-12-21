@@ -104,6 +104,38 @@ def test_mistyped_demo_id_gets_no_exception_anywhere(
         assert db.scalar(select(Analysis).where(Analysis.id == customer_aid)) is None
 
 
+def test_mistyped_demo_id_still_gets_the_expiry_notice(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, sent_emails
+) -> None:
+    _demo(client, monkeypatch, "demo-pin2@example.com")
+    _u, customer_aid, _d = _owner_and_analysis(client, email="cust3@example.com", filename="pelanggan2.csv")
+    monkeypatch.setattr(settings, "demo_analysis_id", customer_aid)
+    with SessionLocal() as db:
+        db.execute(update(Analysis).where(Analysis.id == customer_aid).values(expires_at=now_epoch() + 3 * 86400))
+        db.commit()
+        result = retention_sweep(db)
+    assert result["notified"] >= 1
+    with SessionLocal() as db:
+        assert db.scalar(select(Analysis).where(Analysis.id == customer_aid)).notice_sent_at is not None
+
+
+def test_public_pages_survive_a_db_error_while_demo_is_configured(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.public as public_mod
+
+    _demo(client, monkeypatch, "demo-dbdown@example.com")
+
+    def boom(_db):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(public_mod, "verified_demo_id", boom)
+    for path in ("/about", "/pricing", "/sitemap.xml"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert "/demo" not in r.text, path
+
+
 def test_share_guard_exempts_exactly_demo() -> None:
     from starlette.requests import Request as StarletteRequest
     from fastapi import HTTPException as FastHTTPException

@@ -37,9 +37,9 @@ SHARE_HEADERS = {
 }
 EXEMPT_PREFIXES = ("/s/", "/static/", "/health")
 DEMO_PATH = "/demo"
-# One page view fetches up to 8 tab fragments; 240 per 5 minutes per IP leaves room for real browsing
-# while one client cannot keep the single-concurrency instance busy rendering the demo.
-DEMO_RATE_LIMIT = 240
+# One page view fetches up to 8 tab fragments. 600 per 5 minutes per IP (about 75 page views) lets a
+# class behind one NAT browse together, while one client still cannot pin the instance on renders.
+DEMO_RATE_LIMIT = 600
 DEMO_RATE_WINDOW_S = 300
 DEMO_HEADERS = {
     "Cache-Control": "no-store",
