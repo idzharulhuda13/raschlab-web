@@ -49,7 +49,7 @@ SITEMAP_DEMO_ENTRY = """  <url>
 
 
 def _demo_available() -> bool:
-    return settings.demo_analysis_id is not None
+    return settings.demo_analysis_id is not None and bool(settings.demo_user_email)
 
 
 @router.get("/about", response_class=HTMLResponse)

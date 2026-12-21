@@ -1104,6 +1104,7 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
                 Analysis.notice_sent_at.is_(None),
                 Analysis.expires_at > now,
                 Analysis.expires_at <= notice_threshold,
+                *([Analysis.id != settings.demo_analysis_id] if settings.demo_analysis_id is not None else []),
             )
         ).all()
     )

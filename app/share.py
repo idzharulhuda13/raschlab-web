@@ -12,7 +12,7 @@ from app.auth import COOKIE_NAME, _current_user, _gate_closed, templates
 from app.config import settings
 from app.db import get_session
 from app.explore import PAGE_NOT_FOUND_MSG, render_explore
-from app.models import Analysis, AnalysisShare, Dataset
+from app.models import Analysis, AnalysisShare, Dataset, User
 from app.ratelimit import check_limit, client_ip
 from app.security import (
     hash_password,
@@ -34,7 +34,7 @@ SHARE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex",
 }
-EXEMPT_PREFIXES = ("/s/", "/demo", "/static/", "/health")
+EXEMPT_PREFIXES = ("/s/", "/static/", "/health")
 DEMO_PATH = "/demo"
 DEMO_HEADERS = {
     "Cache-Control": "no-store",
@@ -62,7 +62,7 @@ def share_guard(request: Request) -> None:
     if request.cookies.get(COOKIE_NAME) is not None:
         return
     path = request.url.path
-    if any(path.startswith(prefix) for prefix in EXEMPT_PREFIXES):
+    if path == DEMO_PATH or any(path.startswith(prefix) for prefix in EXEMPT_PREFIXES):
         return
     raise HTTPException(status_code=404, detail=PAGE_NOT_FOUND_MSG)
 
@@ -117,10 +117,15 @@ def resolve_demo(db: Session):
     read-only share surface (person names redacted, no owner controls), without a password or expiry.
     """
     demo_id = settings.demo_analysis_id
-    if demo_id is None:
+    demo_email = settings.demo_user_email
+    if demo_id is None or not demo_email:
         return None
     analysis = db.scalar(select(Analysis).where(Analysis.id == demo_id))
     if analysis is None or analysis.status != "done":
+        return None
+    # Both env vars must agree: a mistyped id that lands on a customer's analysis stays private.
+    owner = db.scalar(select(User).where(User.id == analysis.user_id))
+    if owner is None or owner.email_normalized != demo_email:
         return None
     dataset = db.scalar(
         select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
@@ -135,6 +140,9 @@ def get_demo(request: Request, db: Session = Depends(get_session)):
     def _out(response):
         for key, value in DEMO_HEADERS.items():
             response.headers[key] = value
+        if request.query_params:
+            # Only the bare /demo is indexable; tab and fragment variants are not.
+            response.headers["X-Robots-Tag"] = "noindex"
         return response
 
     resolved = resolve_demo(db)
