@@ -12,6 +12,7 @@ from app.auth import COOKIE_NAME, _current_user, _gate_closed, templates
 from app.config import settings
 from app.db import get_session
 from app.explore import PAGE_NOT_FOUND_MSG, render_explore
+from app.analysis import verified_demo_id
 from app.models import Analysis, AnalysisShare, Dataset
 from app.ratelimit import check_limit, client_ip
 from app.security import (
@@ -35,6 +36,15 @@ SHARE_HEADERS = {
     "X-Robots-Tag": "noindex",
 }
 EXEMPT_PREFIXES = ("/s/", "/static/", "/health")
+DEMO_PATH = "/demo"
+# One page view fetches up to 8 tab fragments. 600 per 5 minutes per IP (about 75 page views) lets a
+# class behind one NAT browse together, while one client still cannot pin the instance on renders.
+DEMO_RATE_LIMIT = 600
+DEMO_RATE_WINDOW_S = 300
+DEMO_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
@@ -57,7 +67,7 @@ def share_guard(request: Request) -> None:
     if request.cookies.get(COOKIE_NAME) is not None:
         return
     path = request.url.path
-    if any(path.startswith(prefix) for prefix in EXEMPT_PREFIXES):
+    if path == DEMO_PATH or any(path.startswith(prefix) for prefix in EXEMPT_PREFIXES):
         return
     raise HTTPException(status_code=404, detail=PAGE_NOT_FOUND_MSG)
 
@@ -103,6 +113,63 @@ def get_share(token: str, request: Request, db: Session = Depends(get_session)):
         logger.exception("share render failed for analysis %s", analysis.id)
         return _harden(JSONResponse(status_code=500, content={"detail": SERVER_ERROR_MSG}))
     return _harden(rendered)
+
+
+def resolve_demo(db: Session):
+    """Return (analysis, dataset) for the configured public demo, or None.
+
+    The demo is one finished analysis picked by DEMO_ANALYSIS_ID. It renders through the same
+    read-only share surface (person names redacted, no owner controls), without a password or expiry.
+    """
+    # Both env vars must agree: a mistyped id that lands on a customer's analysis stays private.
+    demo_id = verified_demo_id(db)
+    if demo_id is None:
+        return None
+    analysis = db.scalar(select(Analysis).where(Analysis.id == demo_id))
+    if analysis is None or analysis.status != "done":
+        return None
+    dataset = db.scalar(
+        select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
+    )
+    if dataset is None:
+        return None
+    return analysis, dataset
+
+
+@router.get(DEMO_PATH, response_class=HTMLResponse)
+def get_demo(request: Request, db: Session = Depends(get_session)):
+    def _out(response):
+        for key, value in DEMO_HEADERS.items():
+            response.headers[key] = value
+        if request.query_params:
+            # Only the bare /demo is indexable; tab and fragment variants are not.
+            response.headers["X-Robots-Tag"] = "noindex"
+        return response
+
+    allowed, retry_after = check_limit(f"demo:{client_ip(request)}", DEMO_RATE_LIMIT, DEMO_RATE_WINDOW_S)
+    if not allowed:
+        response = JSONResponse(status_code=429, content={"detail": TOO_MANY_MSG})
+        response.headers["Retry-After"] = str(retry_after)
+        return _out(response)
+    resolved = resolve_demo(db)
+    if resolved is None:
+        return _out(JSONResponse(status_code=404, content={"detail": PAGE_NOT_FOUND_MSG}))
+    analysis, dataset = resolved
+    try:
+        rendered = render_explore(
+            request,
+            db,
+            analysis,
+            dataset,
+            user=None,
+            share={"token": "", "path": DEMO_PATH, "demo": True},
+        )
+    except HTTPException as exc:
+        return _out(JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}))
+    except Exception:
+        logger.exception("demo render failed for analysis %s", analysis.id)
+        return _out(JSONResponse(status_code=500, content={"detail": SERVER_ERROR_MSG}))
+    return _out(rendered)
 
 
 @router.post("/s/{token}")

@@ -27,6 +27,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app import auth
+from app.config import settings
 from app.db import SessionLocal
 from app.models import Analysis, AnalysisFile, Dataset, User
 from app.parsers import (
@@ -1079,14 +1080,33 @@ def paginate(rows: list[Any], page: Any, per_page: int = RENDER_PAGE) -> Paginat
     )
 
 
+def verified_demo_id(db: Session) -> int | None:
+    """DEMO_ANALYSIS_ID, but only when that analysis belongs to DEMO_USER_EMAIL.
+
+    Every demo exception (public page, retention purge, expiry notice) goes through this, so a
+    mistyped id that lands on a customer's analysis gets no special treatment anywhere.
+    """
+    demo_id = settings.demo_analysis_id
+    demo_email = settings.demo_user_email
+    if demo_id is None or not demo_email:
+        return None
+    owner_email = db.scalar(
+        select(User.email_normalized).join(Analysis, Analysis.user_id == User.id).where(Analysis.id == demo_id)
+    )
+    return demo_id if owner_email == demo_email else None
+
+
 def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
     """Purge expired analyses and dispatch near-expiry email notices."""
     if now is None:
         now = now_epoch()
 
-    expired_ids = list(
-        db.scalars(select(Analysis.id).where(Analysis.expires_at <= now)).all()
-    )
+    demo_id = verified_demo_id(db)
+    expired_q = select(Analysis.id).where(Analysis.expires_at <= now)
+    if demo_id is not None:
+        # The public demo (/demo) is kept past retention; every other analysis follows the 180-day rule.
+        expired_q = expired_q.where(Analysis.id != demo_id)
+    expired_ids = list(db.scalars(expired_q).all())
     deleted_count = len(expired_ids)
     if expired_ids:
         db.execute(delete(AnalysisFile).where(AnalysisFile.analysis_id.in_(expired_ids)))
@@ -1101,6 +1121,7 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
                 Analysis.notice_sent_at.is_(None),
                 Analysis.expires_at > now,
                 Analysis.expires_at <= notice_threshold,
+                *([Analysis.id != demo_id] if demo_id is not None else []),
             )
         ).all()
     )

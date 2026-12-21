@@ -585,7 +585,7 @@ def render_explore(
         "delete_lists": _delete_lists_from_params(params),
     }
     context["explore_path"] = (
-        f"/s/{share['token']}" if shared else f"/analyses/{analysis.id}/explore"
+        (share.get("path") or f"/s/{share['token']}") if shared else f"/analyses/{analysis.id}/explore"
     )
 
     if fragment is None:

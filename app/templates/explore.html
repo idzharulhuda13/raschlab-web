@@ -8,6 +8,20 @@
 {% set view_label = view_labels.get(active_view, active_view) %}
 {% block title %}{{ view_label }}: {{ dataset.filename }}: RaschLab{% endblock %}
 
+{% block seo %}
+{% if share and share.get('demo') and not request.query_params %}
+  <meta name="robots" content="index, follow">
+  <meta name="description" content="Contoh hasil analisis Rasch di RaschLab dari data sintetis: peta Wright, kecocokan butir, partisipan, opsi dan distraktor. Bisa dibuka tanpa akun.">
+  <link rel="canonical" href="https://raschlab.idzharulhuda.com/demo">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Contoh hasil analisis - RaschLab">
+  <meta property="og:url" content="https://raschlab.idzharulhuda.com/demo">
+  <meta name="twitter:card" content="summary">
+{% else %}
+  <meta name="robots" content="noindex">
+{% endif %}
+{% endblock %}
+
 {% block head %}
 <script src="/static/explorer-charts.js" defer></script>
 <script src="/static/explorer.js" defer></script>
@@ -20,6 +34,13 @@
     Analisis selesai. Semua tabel hasil ada di tab di bawah.
   </div>
   {% endif %}
+  {% set demo_mode = share_mode and share and share.get('demo') %}
+  {% if demo_mode %}
+  <div class="alert alert--info" role="note">
+    <p><strong>Contoh hasil analisis RaschLab.</strong> Datanya sintetis, dibuat program untuk demo, bukan jawaban peserta sungguhan. Semua tab bisa dibuka tanpa akun; nama peserta disembunyikan, sama seperti tautan bagikan.</p>
+    <p><a href="/register" class="btn btn--primary">Analisis data kamu sendiri</a> <a href="/about" class="btn btn--secondary">Tentang RaschLab</a></p>
+  </div>
+  {% endif %}
   <div class="dash-crumbs">
     {% if not share_mode %}<a href="/datasets/{{ dataset.id }}" class="back-link">Kembali ke {{ dataset.filename }}</a>{% endif %}
     <span class="dash-eyebrow mono">Analisis #{{ analysis.id }}</span>
@@ -29,7 +50,9 @@
       <h1 class="detail-title">{{ dataset.filename }}</h1>
       <div class="dash-chips">
         <span class="chip chip--fit"><span class="chip-glyph">OK</span> Selesai</span>
-        {% if share_mode %}
+        {% if demo_mode %}
+        <span class="chip chip--accent">Contoh, data sintetis</span>
+        {% elif share_mode %}
         <span class="chip chip--accent">Hasil dibagikan</span>
         {% endif %}
         {% if mark_state == 'dipakai' %}
@@ -37,7 +60,7 @@
         {% elif mark_state == 'arsip' %}
         <span class="chip chip--warn">Arsip</span>
         {% endif %}
-        <span class="field-hint">Hasil analisis disimpan selama {{ retention_days }} hari.</span>
+        {% if not demo_mode %}<span class="field-hint">Hasil analisis disimpan selama {{ retention_days }} hari.</span>{% endif %}
       </div>
     </div>
     {% if can_mark or not share_mode %}
