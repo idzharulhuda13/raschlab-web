@@ -27,6 +27,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app import auth
+from app.config import settings
 from app.db import SessionLocal
 from app.models import Analysis, AnalysisFile, Dataset, User
 from app.parsers import (
@@ -1084,9 +1085,11 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
     if now is None:
         now = now_epoch()
 
-    expired_ids = list(
-        db.scalars(select(Analysis.id).where(Analysis.expires_at <= now)).all()
-    )
+    expired_q = select(Analysis.id).where(Analysis.expires_at <= now)
+    if settings.demo_analysis_id is not None:
+        # The public demo (/demo) is kept past retention; every other analysis follows the 180-day rule.
+        expired_q = expired_q.where(Analysis.id != settings.demo_analysis_id)
+    expired_ids = list(db.scalars(expired_q).all())
     deleted_count = len(expired_ids)
     if expired_ids:
         db.execute(delete(AnalysisFile).where(AnalysisFile.analysis_id.in_(expired_ids)))

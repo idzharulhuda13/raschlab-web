@@ -34,7 +34,12 @@ SHARE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Robots-Tag": "noindex",
 }
-EXEMPT_PREFIXES = ("/s/", "/static/", "/health")
+EXEMPT_PREFIXES = ("/s/", "/demo", "/static/", "/health")
+DEMO_PATH = "/demo"
+DEMO_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
@@ -103,6 +108,54 @@ def get_share(token: str, request: Request, db: Session = Depends(get_session)):
         logger.exception("share render failed for analysis %s", analysis.id)
         return _harden(JSONResponse(status_code=500, content={"detail": SERVER_ERROR_MSG}))
     return _harden(rendered)
+
+
+def resolve_demo(db: Session):
+    """Return (analysis, dataset) for the configured public demo, or None.
+
+    The demo is one finished analysis picked by DEMO_ANALYSIS_ID. It renders through the same
+    read-only share surface (person names redacted, no owner controls), without a password or expiry.
+    """
+    demo_id = settings.demo_analysis_id
+    if demo_id is None:
+        return None
+    analysis = db.scalar(select(Analysis).where(Analysis.id == demo_id))
+    if analysis is None or analysis.status != "done":
+        return None
+    dataset = db.scalar(
+        select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
+    )
+    if dataset is None:
+        return None
+    return analysis, dataset
+
+
+@router.get(DEMO_PATH, response_class=HTMLResponse)
+def get_demo(request: Request, db: Session = Depends(get_session)):
+    def _out(response):
+        for key, value in DEMO_HEADERS.items():
+            response.headers[key] = value
+        return response
+
+    resolved = resolve_demo(db)
+    if resolved is None:
+        return _out(JSONResponse(status_code=404, content={"detail": PAGE_NOT_FOUND_MSG}))
+    analysis, dataset = resolved
+    try:
+        rendered = render_explore(
+            request,
+            db,
+            analysis,
+            dataset,
+            user=None,
+            share={"token": "", "path": DEMO_PATH, "demo": True},
+        )
+    except HTTPException as exc:
+        return _out(JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}))
+    except Exception:
+        logger.exception("demo render failed for analysis %s", analysis.id)
+        return _out(JSONResponse(status_code=500, content={"detail": SERVER_ERROR_MSG}))
+    return _out(rendered)
 
 
 @router.post("/s/{token}")

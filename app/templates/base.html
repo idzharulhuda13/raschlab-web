@@ -29,7 +29,12 @@
   <a href="#main-content" class="skip-link">Lewati ke konten utama</a>
   <header class="appbar">
     <div class="appbar-inner">
-      {% if share_mode %}
+      {% if share_mode and share is defined and share and share.get('demo') %}
+      <a href="/about" class="wordmark">
+        <span>RaschLab</span>
+        <span class="wordmark-caption">contoh hasil</span>
+      </a>
+      {% elif share_mode %}
       <span class="wordmark">
         <span>RaschLab</span>
         <span class="wordmark-caption">hasil dibagikan</span>

@@ -33,7 +33,7 @@
       <dd class="fact-value">belum ditetapkan</dd>
     </dl>
 
-    <p><a href="/about">Tentang</a>, <a href="/changelog">Perubahan</a>, <a href="/register">Daftar akun</a></p>
+    <p>{% if demo_available %}<a href="/demo">Contoh hasil analisis</a>, {% endif %}<a href="/about">Tentang</a>, <a href="/changelog">Perubahan</a>, <a href="/register">Daftar akun</a></p>
   </div>
 </section>
 {% endblock %}
