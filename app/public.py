@@ -1,10 +1,13 @@
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from app.config import settings
+from sqlalchemy.orm import Session
+
+from app.analysis import verified_demo_id
+from app.db import get_session
 from app.ui import initials_for
 
 router = APIRouter()
@@ -48,21 +51,21 @@ SITEMAP_DEMO_ENTRY = """  <url>
 """
 
 
-def _demo_available() -> bool:
-    return settings.demo_analysis_id is not None and bool(settings.demo_user_email)
+def _demo_available(db: Session) -> bool:
+    return verified_demo_id(db) is not None
 
 
 @router.get("/about", response_class=HTMLResponse)
-def get_about(request: Request):
+def get_about(request: Request, db: Session = Depends(get_session)):
     return templates.TemplateResponse(
-        request=request, name="about.html", context={"demo_available": _demo_available()}
+        request=request, name="about.html", context={"demo_available": _demo_available(db)}
     )
 
 
 @router.get("/pricing", response_class=HTMLResponse)
-def get_pricing(request: Request):
+def get_pricing(request: Request, db: Session = Depends(get_session)):
     return templates.TemplateResponse(
-        request=request, name="pricing.html", context={"demo_available": _demo_available()}
+        request=request, name="pricing.html", context={"demo_available": _demo_available(db)}
     )
 
 
@@ -77,6 +80,6 @@ def get_robots():
 
 
 @router.get("/sitemap.xml")
-def get_sitemap():
-    demo = SITEMAP_DEMO_ENTRY if _demo_available() else ""
+def get_sitemap(db: Session = Depends(get_session)):
+    demo = SITEMAP_DEMO_ENTRY if _demo_available(db) else ""
     return Response(content=SITEMAP_XML_CONTENT.replace("{demo}", demo), media_type="application/xml")

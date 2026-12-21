@@ -86,6 +86,49 @@ def test_demo_refuses_an_analysis_not_owned_by_the_demo_account(
     assert "rahasia.csv" not in r.text
 
 
+def test_mistyped_demo_id_gets_no_exception_anywhere(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _demo(client, monkeypatch, "demo-pin@example.com")
+    _u, customer_aid, _d = _owner_and_analysis(client, email="cust2@example.com", filename="pelanggan.csv")
+    monkeypatch.setattr(settings, "demo_analysis_id", customer_aid)  # typo lands on a customer
+    client.cookies.delete(COOKIE_NAME)
+    assert 'href="/demo"' not in client.get("/about").text
+    assert "/demo</loc>" not in client.get("/sitemap.xml").text
+    with SessionLocal() as db:
+        db.execute(update(Analysis).where(Analysis.id == customer_aid).values(expires_at=now_epoch() - 10))
+        db.commit()
+        result = retention_sweep(db)
+    assert result["deleted"] >= 1
+    with SessionLocal() as db:
+        assert db.scalar(select(Analysis).where(Analysis.id == customer_aid)) is None
+
+
+def test_share_guard_exempts_exactly_demo() -> None:
+    from starlette.requests import Request as StarletteRequest
+    from fastapi import HTTPException as FastHTTPException
+
+    from app.share import SHARE_COOKIE, share_guard
+
+    def req(path: str) -> StarletteRequest:
+        cookie = f"{SHARE_COOKIE}=x".encode()
+        return StarletteRequest({"type": "http", "path": path, "headers": [(b"cookie", cookie)], "query_string": b""})
+
+    share_guard(req("/demo"))  # exempt: no raise
+    for path in ("/demo-admin", "/demos", "/demo/x"):
+        with pytest.raises(FastHTTPException):
+            share_guard(req(path))
+
+
+def test_demo_is_rate_limited(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.share as share_mod
+
+    _demo(client, monkeypatch, "demo-rl@example.com")
+    monkeypatch.setattr(share_mod, "DEMO_RATE_LIMIT", 3)
+    codes = [client.get("/demo").status_code for _ in range(4)]
+    assert codes == [200, 200, 200, 429]
+
+
 def test_demo_404_without_demo_email(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     _demo(client, monkeypatch, "demo-noemail@example.com")
     monkeypatch.setattr(settings, "demo_user_email", None)

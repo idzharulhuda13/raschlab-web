@@ -12,7 +12,8 @@ from app.auth import COOKIE_NAME, _current_user, _gate_closed, templates
 from app.config import settings
 from app.db import get_session
 from app.explore import PAGE_NOT_FOUND_MSG, render_explore
-from app.models import Analysis, AnalysisShare, Dataset, User
+from app.analysis import verified_demo_id
+from app.models import Analysis, AnalysisShare, Dataset
 from app.ratelimit import check_limit, client_ip
 from app.security import (
     hash_password,
@@ -36,6 +37,10 @@ SHARE_HEADERS = {
 }
 EXEMPT_PREFIXES = ("/s/", "/static/", "/health")
 DEMO_PATH = "/demo"
+# One page view fetches up to 8 tab fragments; 240 per 5 minutes per IP leaves room for real browsing
+# while one client cannot keep the single-concurrency instance busy rendering the demo.
+DEMO_RATE_LIMIT = 240
+DEMO_RATE_WINDOW_S = 300
 DEMO_HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -116,16 +121,12 @@ def resolve_demo(db: Session):
     The demo is one finished analysis picked by DEMO_ANALYSIS_ID. It renders through the same
     read-only share surface (person names redacted, no owner controls), without a password or expiry.
     """
-    demo_id = settings.demo_analysis_id
-    demo_email = settings.demo_user_email
-    if demo_id is None or not demo_email:
+    # Both env vars must agree: a mistyped id that lands on a customer's analysis stays private.
+    demo_id = verified_demo_id(db)
+    if demo_id is None:
         return None
     analysis = db.scalar(select(Analysis).where(Analysis.id == demo_id))
     if analysis is None or analysis.status != "done":
-        return None
-    # Both env vars must agree: a mistyped id that lands on a customer's analysis stays private.
-    owner = db.scalar(select(User).where(User.id == analysis.user_id))
-    if owner is None or owner.email_normalized != demo_email:
         return None
     dataset = db.scalar(
         select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
@@ -145,6 +146,11 @@ def get_demo(request: Request, db: Session = Depends(get_session)):
             response.headers["X-Robots-Tag"] = "noindex"
         return response
 
+    allowed, retry_after = check_limit(f"demo:{client_ip(request)}", DEMO_RATE_LIMIT, DEMO_RATE_WINDOW_S)
+    if not allowed:
+        response = JSONResponse(status_code=429, content={"detail": TOO_MANY_MSG})
+        response.headers["Retry-After"] = str(retry_after)
+        return _out(response)
     resolved = resolve_demo(db)
     if resolved is None:
         return _out(JSONResponse(status_code=404, content={"detail": PAGE_NOT_FOUND_MSG}))
