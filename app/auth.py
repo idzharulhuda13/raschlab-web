@@ -33,6 +33,9 @@ COOKIE_NAME = "raschlab_sid"
 SESSION_TTL_S = 2592000
 VERIFY_TTL_S = 86400
 RESET_TTL_S = 3600
+PASSWORD_POLICY_MSG = "Password harus 10 sampai 128 karakter."
+# For pages whose URL or body carries a one-time token: no shared caches, no Referer.
+TOKEN_PAGE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 templates.env.globals["initials_for"] = initials_for
@@ -200,7 +203,7 @@ def post_register(
         return templates.TemplateResponse(
             request=request,
             name="register.html",
-            context={"error": "Password minimal 10 karakter."},
+            context={"error": PASSWORD_POLICY_MSG},
             status_code=200,
         )
     norm_email = _norm(email)
@@ -212,6 +215,9 @@ def post_register(
             # same page. No token is issued and no email is sent here; the
             # unverified branch below keeps the resend-verification flow intact.
             return RedirectResponse("/register?msg=sent", 303)
+        # Nobody has proven this address yet, so the latest sign-up decides the password. Keeping
+        # the first one would verify the account under a password its owner may never have typed.
+        user.password_hash = hash_password(password)
         raw = _issue_verify(db, user)
         db.commit()
         try:
@@ -260,12 +266,11 @@ def get_verify(request: Request, token: str = "", db: Session = Depends(get_sess
     """Confirm before consuming: a scanner that pre-fetches this URL must not burn the token."""
     if _pending_verify_token(token, db) is None:
         return RedirectResponse("/login?msg=verify_failed", 303)
-    # The token sits in this URL: keep it out of shared caches and out of third-party Referer values.
     return templates.TemplateResponse(
         request=request,
         name="verify.html",
         context={"token": token},
-        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        headers=TOKEN_PAGE_HEADERS,
     )
 
 
@@ -513,6 +518,7 @@ def get_reset(request: Request, token: str = "", db: Session = Depends(get_sessi
         name="reset.html",
         context={"token": token},
         status_code=200,
+        headers=TOKEN_PAGE_HEADERS,
     )
 
 
@@ -534,8 +540,9 @@ def post_reset(
         return templates.TemplateResponse(
             request=request,
             name="reset.html",
-            context={"token": token, "error": "Password minimal 10 karakter."},
+            context={"token": token, "error": PASSWORD_POLICY_MSG},
             status_code=200,
+            headers=TOKEN_PAGE_HEADERS,
         )
     token_h = hash_token(token)
     token_row = db.execute(

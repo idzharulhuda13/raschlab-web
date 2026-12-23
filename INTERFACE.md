@@ -25,7 +25,7 @@ in the same repo). Names here are final; do not rename anything.
 |---|---|---|
 | `/` | GET | renders `gate.html` while `GATE_OPEN` is not `true`. 200, no database call. |
 | `/health` | GET | `{"status":"ok","version":"<APP_VERSION>","commit":"<short sha or 'dev'>"}`. No database call, no template. |
-| `/health/db` | GET | `{"db":"ok"}` after `SELECT 1`, `{"db":"unconfigured"}` when `DATABASE_URL` is missing, `{"db":"error","detail":"<message>"}` on failure. Always HTTP 200 so a monitor can read the body. |
+| `/health/db` | GET | `{"db":"ok"}` after `SELECT 1`, `{"db":"unconfigured"}` when `DATABASE_URL` is missing, `{"db":"error"}` on failure (the driver message goes to the log only). Always HTTP 200 so a monitor can read the body. |
 | `/static/*` | GET | static files from `app/static` |
 
 ## Python module contracts
