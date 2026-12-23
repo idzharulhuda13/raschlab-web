@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import datetime
 import json
 import logging
 from typing import Any
@@ -48,6 +47,7 @@ from app.ingest import _build_dataset_context
 from app.models import Analysis, Dataset
 from app.ratelimit import check_limit, client_ip
 from app.security import now_epoch
+from app.ui import wib_label
 
 logger = logging.getLogger("app.analyze")
 
@@ -59,13 +59,6 @@ BAND_X0, BAND_X1 = 10.0, 550.0
 
 # The upload and the matrix run to megabytes; both load on first access where they are needed.
 WITHOUT_BLOBS = (defer(Dataset.raw_gzip), defer(Dataset.matrix_gzip))
-
-WIB = datetime.timezone(datetime.timedelta(hours=7))
-
-
-def wib_label(epoch: int) -> str:
-    """Render an epoch in the users' time zone; the server clock is UTC."""
-    return datetime.datetime.fromtimestamp(epoch, WIB).strftime("%Y-%m-%d %H:%M WIB")
 
 
 def _clean_audit(person_rows: list[list[str]], rekap: dict[str, str]) -> dict[str, Any] | None:

@@ -19,7 +19,8 @@ import app.db
 from app import auth
 from app.analysis import load_tables, mark_analysis, retention_sweep
 from app.db import SessionLocal
-from app.models import Analysis, AnalysisFile, Dataset
+from app.explore import owner_share_info
+from app.models import Analysis, AnalysisFile, AnalysisShare, Dataset, User
 from tests.test_analysis_settings import _create_authenticated_user, _upload_and_commit_sample
 from tests.test_delete_list_inputs import _install_fake_engine
 from tests.test_mark_primary import _create_analysis, _create_dataset, _create_user, _login, _primary_at
@@ -285,6 +286,32 @@ def test_results_list_shows_wib_on_a_utc_server(client: TestClient, monkeypatch)
         time.tzset()
     assert "2026-12-24 01:30 WIB" in html
     assert "2026-12-23 18:30" not in html
+
+
+def test_account_and_share_dates_use_wib_on_a_utc_server(client: TestClient, monkeypatch):
+    _seed(client, created_at=1798050600)
+    analysis = _newest()
+    with SessionLocal() as db:
+        db.get(User, analysis.user_id).created_at = 1798050600
+        db.add(
+            AnalysisShare(
+                analysis_id=analysis.id, user_id=analysis.user_id, token_hash="t", password_hash="p",
+                created_at=1798050600, expires_at=4102441200,  # 2099-12-31 23:00 UTC
+            )
+        )
+        db.commit()
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        html = client.get("/account").text
+        with SessionLocal() as db:
+            share = owner_share_info(db, analysis.id)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert html.count("2026-12-24") == 2
+    assert "2026-12-23" not in html
+    assert share == {"expires_label": "2100-01-01 06:00 WIB"}
 
 
 def test_result_pages_do_not_fetch_the_dataset_blobs(client: TestClient):
