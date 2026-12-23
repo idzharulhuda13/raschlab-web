@@ -10,6 +10,7 @@ between preview, commit, and verification tests.
 import csv
 import io
 import re
+import zipfile
 from typing import Any, Iterable, NamedTuple
 import openpyxl
 
@@ -104,6 +105,16 @@ PERSON_LABEL_HEADERS: frozenset[str] = frozenset(
         "person_id",
         "sample",
         "sampel",
+        "nama_siswa",
+        "nama_peserta",
+        "nama_lengkap",
+        "nama_murid",
+        "no.",
+        "no_urut",
+        "no._urut",
+        "no_absen",
+        "no._absen",
+        "no._peserta",
     }
 )
 
@@ -124,6 +135,19 @@ KEY_ROW_LABELS: frozenset[str] = frozenset(
 # row, is an identity column that was not recognised by PERSON_LABEL_HEADERS.
 MAX_DISTINCT_TOKENS_PER_ITEM: int = 64
 UNIQUE_COLUMN_RATIO: float = 0.5
+
+# The widest and longest sheet Excel can hold. A wider matrix only yields a page too large to serve.
+MAX_ITEM_COLUMNS: int = 16_384
+XLSX_MAX_ROWS: int = 1_048_576
+
+# openpyxl holds a whole <row> (or <si>) as XML nodes before it can drop it, at roughly 90 bytes of
+# memory per byte of XML in the worst case: a 12 KB upload holding one 8 MB row took 677 MB.
+XLSX_MAX_STRETCH: int = 3 * 1024 * 1024
+XLSX_MAX_UNPACKED: int = 256 * 1024 * 1024
+XLSX_MAX_RECORDS: int = XLSX_MAX_ROWS
+XLSX_RECORD_END = re.compile(rb"</(?:\w{1,20}:)?(?:row|si)>")
+# Parts openpyxl never opens in read-only mode; a logo or a pivot cache may be legitimately large.
+XLSX_UNREAD_PARTS: tuple[str, ...] = ("xl/media/", "xl/embeddings/", "xl/pivotCache/")
 
 
 def _cells_over_limit(total_cells: int) -> str:
@@ -176,6 +200,7 @@ def _sniff_delimiter(sample: str | Iterable[str]) -> str:
 
     best_delim = ","
     best_count = 1
+    widest = {}
 
     for d in delims:
         try:
@@ -183,11 +208,15 @@ def _sniff_delimiter(sample: str | Iterable[str]) -> str:
             counts = [len(row) for row in reader]
         except Exception:
             continue
+        widest[d] = max(counts, default=1)
         if counts and all(c == counts[0] for c in counts) and counts[0] > 1:
             if counts[0] > best_count:
                 best_count = counts[0]
                 best_delim = d
 
+    if best_count == 1 and widest:
+        # Ragged rows agree on no delimiter; the one that splits at all is still the right one.
+        return max(widest, key=widest.get)
     return best_delim
 
 
@@ -222,6 +251,34 @@ def _looks_like_data(cell: str) -> bool:
     return True
 
 
+WIDE_ROW_MSG = (
+    "Baris ke-{row} berisi lebih banyak kolom daripada baris judul, jadi jawaban bisa bergeser atau hilang. "
+    "Beri judul pada setiap kolom, hapus baris lain di atas baris judul, dan apit nama yang memuat "
+    "pemisah kolom dengan tanda kutip."
+)
+XLSX_TOO_BIG_MSG = (
+    "Isi berkas XLSX terlalu besar setelah dibuka. "
+    "Salin tabel respon ke berkas baru, atau simpan sebagai CSV, lalu unggah lagi."
+)
+
+
+def _reject_too_many_items(n_items: int) -> None:
+    if n_items > MAX_ITEM_COLUMNS:
+        found, limit = (f"{n:,}".replace(",", ".") for n in (n_items, MAX_ITEM_COLUMNS))
+        raise _StorageError(f"Berkas memuat {found} kolom butir, paling banyak {limit}.")
+
+
+def _decode(raw: bytes) -> str:
+    """UTF-8 first, then the Windows code page Excel uses for a plain "CSV" save."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")
+    if "\x00" in text:
+        raise _StorageError("Berkas bukan teks biasa. Simpan ulang sebagai CSV UTF-8.")
+    return text
+
+
 def _reject_unrecognised_header(header: list[str], has_person_col: bool) -> None:
     """Refuse a first row only when the WHOLE row reads as data, not as column names.
 
@@ -248,80 +305,114 @@ def _reject_duplicate_columns(item_labels: list[str]) -> None:
         seen.add(key)
 
 
-def parse_delimited(raw: bytes) -> ParsedDataset:
-    """Parse UTF-8/UTF-8-SIG delimited text into person labels, item labels, and cells."""
-    if len(raw) > _MAX_UPLOAD_BYTES:
-        raise _StorageError(
-            f"Payload size {len(raw)} bytes exceeds MAX_UPLOAD_BYTES ({_MAX_UPLOAD_BYTES})"
-        )
+def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedDataset:
+    """Turn stripped cell rows, header first, into labels, cells, and the optional key row.
 
-    lines = raw.decode("utf-8-sig").splitlines()
-    non_empty = [line for line in lines if line.strip()]
-    if not non_empty:
-        return ParsedDataset(person_labels=[], item_labels=[], rows=[])
-
-    reader = csv.reader(lines, delimiter=_sniff_delimiter(non_empty[:10]))
+    ``n_lines`` is the known row count of the file, used to report its whole size over the cap.
+    """
     header: list[str] | None = None
     has_person_col, item_labels = False, []
     person_labels, rows = [], []
     answer_key: list[str] | None = None
-    total_cells, row_idx = 0, 0
+    total_cells, line_no = 0, 0
 
-    for raw_row in reader:
-        if not any(cell.strip() for cell in raw_row):
+    for cells in cell_rows:
+        if not any(cells):
             continue
+        line_no += 1
 
         if header is None:
-            header = [c.strip() for c in raw_row]
-            while header and not header[-1]:
+            header = list(cells)
+            while not header[-1]:
                 header.pop()
-            if not header:
-                header = None
-                continue
-            has_person_col = _normalize_header(header[0]) in PERSON_LABEL_HEADERS
+            # A blank corner above the names (pandas index, Excel) is an identity column without a title.
+            blank_corner = not header[0] and not all(_looks_like_data(c) for c in header)
+            has_person_col = blank_corner or _normalize_header(header[0]) in PERSON_LABEL_HEADERS
             item_labels = header[1:] if has_person_col else header
+            _reject_too_many_items(len(item_labels))
             _reject_unrecognised_header(header, has_person_col)
             _reject_duplicate_columns(item_labels)
             continue
 
-        n_items = len(item_labels)
-        if has_person_col:
-            marker = _normalize_header(raw_row[0]) if raw_row else ""
-            item_cells = [c.strip() for c in raw_row[1 : 1 + n_items]]
-        else:
-            marker = ""
-            item_cells = [c.strip() for c in raw_row[:n_items]]
+        if any(cells[len(header) :]):
+            raise _StorageError(WIDE_ROW_MSG.format(row=line_no))
 
-        if len(item_cells) < n_items:
-            item_cells.extend([""] * (n_items - len(item_cells)))
+        n_items = len(item_labels)
+        first = 1 if has_person_col else 0
+        item_cells = cells[first : first + n_items]
+        item_cells.extend([""] * (n_items - len(item_cells)))
 
         # A row whose first cell names the answer key, with every item filled, is the
         # key row of the export: it is the key, never a respondent.
         if (
             answer_key is None
-            and marker in KEY_ROW_LABELS
+            and has_person_col
+            and _normalize_header(cells[0]) in KEY_ROW_LABELS
             and item_cells
-            and all(cell for cell in item_cells)
+            and all(item_cells)
         ):
             answer_key = item_cells
             continue
 
-        row_idx += 1
-        if not has_person_col:
-            p_label = f"P{row_idx:04d}"
-        else:
-            p_label = (raw_row[0].strip() or f"P{row_idx:04d}") if raw_row else f"P{row_idx:04d}"
-
         total_cells += n_items
         if total_cells > _MAX_CELLS:
             # Report the whole file, not the partial count at the moment the cap tripped.
-            projected = max(total_cells, (len(non_empty) - 1) * n_items)
-            raise _StorageError(_cells_over_limit(projected))
+            raise _StorageError(_cells_over_limit(max(total_cells, (n_lines - 1) * n_items)))
 
-        person_labels.append(p_label)
+        person_labels.append((cells[0] if has_person_col else "") or f"P{len(rows) + 1:04d}")
         rows.append(item_cells)
 
     return ParsedDataset(person_labels=person_labels, item_labels=item_labels, rows=rows, key=answer_key)
+
+
+def parse_delimited(raw: bytes) -> ParsedDataset:
+    """Parse delimited text (UTF-8, or Windows-1252) into person labels, item labels, and cells."""
+    if len(raw) > _MAX_UPLOAD_BYTES:
+        raise _StorageError(
+            f"Payload size {len(raw)} bytes exceeds MAX_UPLOAD_BYTES ({_MAX_UPLOAD_BYTES})"
+        )
+
+    # Not splitlines(): it also breaks on U+2028 and friends, which occur inside pasted names.
+    lines = re.split(r"\r\n|\r|\n", _decode(raw))
+    non_empty = [line for line in lines if line.strip()]
+    if not non_empty:
+        return ParsedDataset(person_labels=[], item_labels=[], rows=[])
+
+    reader = csv.reader(lines, delimiter=_sniff_delimiter(non_empty[:10]))
+    return _build_table(([c.strip() for c in row] for row in reader), n_lines=len(non_empty))
+
+
+def _reject_xlsx_bomb(raw: bytes) -> None:
+    """Stream every part once and refuse a workbook that would not fit in memory when parsed."""
+    unpacked = records = 0
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        for info in archive.infolist():
+            if info.filename.startswith(XLSX_UNREAD_PARTS):
+                continue
+            stretch, tail = 0, b""  # bytes since the last closing tag, and the undecided end of the window
+            with archive.open(info) as part:
+                while chunk := part.read(1024 * 1024):
+                    unpacked += len(chunk)
+                    window, last = tail + chunk, 0
+                    for match in XLSX_RECORD_END.finditer(window):
+                        records, last = records + 1, match.end()
+                    stretch = len(window) - last if last else stretch + len(chunk)
+                    tail = window[max(last, len(window) - 32) :]
+                    if (
+                        stretch > XLSX_MAX_STRETCH
+                        or unpacked > XLSX_MAX_UNPACKED
+                        or records > XLSX_MAX_RECORDS
+                    ):
+                        raise _StorageError(XLSX_TOO_BIG_MSG)
+
+
+def _xlsx_rows(ws: Any) -> Iterable[list[str]]:
+    # The declared <dimension> is only a hint, and some exporters write "A1" for the whole sheet.
+    ws.reset_dimensions()
+    for idx, row in enumerate(ws.iter_rows(values_only=True)):
+        if idx >= XLSX_MAX_ROWS:
+            raise _StorageError(XLSX_TOO_BIG_MSG)
+        yield [_format_cell(v) for v in row]
 
 
 def parse_xlsx(raw: bytes) -> ParsedDataset:
@@ -331,67 +422,33 @@ def parse_xlsx(raw: bytes) -> ParsedDataset:
             f"Payload size {len(raw)} bytes exceeds MAX_UPLOAD_BYTES ({_MAX_UPLOAD_BYTES})"
         )
 
-    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     try:
-        sheet_names = wb.sheetnames
-        if not sheet_names:
-            return ParsedDataset(person_labels=[], item_labels=[], rows=[])
-        ws = wb[sheet_names[0]]
+        _reject_xlsx_bomb(raw)
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        try:
+            if not wb.sheetnames:
+                return ParsedDataset(person_labels=[], item_labels=[], rows=[])
+            return _build_table(_xlsx_rows(wb[wb.sheetnames[0]]))
+        finally:
+            wb.close()
+    except _StorageError:
+        raise
+    except Exception as exc:
+        raise ValueError("isi XLSX tidak dapat dibaca. Simpan ulang dari Excel, lalu unggah lagi.") from exc
 
-        header: list[str] | None = None
-        has_person_col, item_labels = False, []
-        person_labels, rows = [], []
-        total_cells, row_idx = 0, 0
 
-        for raw_row in ws.iter_rows(values_only=True):
-            formatted_cells = [_format_cell(v) for v in raw_row]
-            if not any(formatted_cells):
-                continue
-
-            if header is None:
-                header = formatted_cells
-                while header and not header[-1]:
-                    header.pop()
-                if not header:
-                    header = None
-                    continue
-                has_person_col = _normalize_header(header[0]) in PERSON_LABEL_HEADERS
-                item_labels = header[1:] if has_person_col else header
-                _reject_unrecognised_header(header, has_person_col)
-                _reject_duplicate_columns(item_labels)
-                continue
-
-            row_idx += 1
-            n_items = len(item_labels)
-            if has_person_col:
-                p_label = (
-                    formatted_cells[0].strip() or f"P{row_idx:04d}"
-                    if formatted_cells
-                    else f"P{row_idx:04d}"
-                )
-                item_cells = formatted_cells[1 : 1 + n_items]
-            else:
-                p_label = f"P{row_idx:04d}"
-                item_cells = formatted_cells[:n_items]
-
-            if len(item_cells) < n_items:
-                item_cells.extend([""] * (n_items - len(item_cells)))
-
-            total_cells += n_items
-            if total_cells > _MAX_CELLS:
-                raise _StorageError(_cells_over_limit(total_cells))
-
-            person_labels.append(p_label)
-            rows.append(item_cells)
-
-        return ParsedDataset(person_labels=person_labels, item_labels=item_labels, rows=rows)
-    finally:
-        wb.close()
+def _layout_directive(control: dict[str, Any], name: str, default: int | None = None) -> int:
+    value = control.get(name, control.get(name.lower(), default))
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} pada berkas kontrol harus berupa bilangan bulat minimal 1.")
+    return value
 
 
 def parse_control(raw: bytes) -> dict[str, Any]:
     """Parse Winsteps control directives from the &INST ... &END block."""
-    lines = raw.decode("utf-8-sig").splitlines()
+    lines = _decode(raw).splitlines()
     inst_idx: int | None = None
     end_idx: int | None = None
 
@@ -429,7 +486,7 @@ def parse_control(raw: bytes) -> dict[str, Any]:
 
     if "KEY1" in result:
         result["KEY1"] = str(result["KEY1"])
-        if "NI" in result and len(result["KEY1"]) != int(result["NI"]):
+        if "NI" in result and len(result["KEY1"]) != _layout_directive(result, "NI"):
             raise ValueError(
                 f"Panjang kunci jawaban pada berkas kontrol ({len(result['KEY1'])}) tidak sama dengan NI ({result['NI']})."
             )
@@ -439,11 +496,13 @@ def parse_control(raw: bytes) -> dict[str, Any]:
 
 def parse_prn(raw: bytes, control: dict[str, Any]) -> PrnDataset:
     """Parse fixed-width Winsteps matrix rows using control directives."""
-    item1 = int(control.get("ITEM1") or control.get("item1"))
-    ni = int(control.get("NI") or control.get("ni"))
-    namlen = int(control.get("NAMLEN") or control.get("namlen"))
+    item1 = _layout_directive(control, "ITEM1")
+    ni = _layout_directive(control, "NI")
+    name1 = _layout_directive(control, "NAME1", default=1)
+    namlen = _layout_directive(control, "NAMLEN")
+    _reject_too_many_items(ni)
 
-    lines = raw.decode("utf-8-sig").splitlines()
+    lines = _decode(raw).splitlines()
     labels, rows = [], []
     total_cells = 0
 
@@ -453,7 +512,7 @@ def parse_prn(raw: bytes, control: dict[str, Any]) -> PrnDataset:
         total_cells += ni
         if total_cells > _MAX_CELLS:
             raise _StorageError(_cells_over_limit(total_cells))
-        labels.append(line[0:namlen].strip())
+        labels.append(line[name1 - 1 : name1 - 1 + namlen].strip())
         raw_row = line[item1 - 1 : item1 - 1 + ni]
         rows.append(raw_row.ljust(ni, " "))
 

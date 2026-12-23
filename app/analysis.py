@@ -74,6 +74,9 @@ ANCHOR_MAX_BYTES = 64 * 1024
 ANCHOR_MAX_LINES = 5000
 PICK_ANCHOR_NAME = "jangkar-dipilih.txt"
 
+# Every matrix row is padded to the longest person label, so the product is what costs memory.
+MAX_LABEL_CHARS = 32 * 1024 * 1024
+
 PARAMS_DEFAULT = {
     "misfit": MISFIT_THRESHOLD_DEFAULT,
     "mode": "compat",
@@ -398,6 +401,22 @@ def build_matrix_gzip(
             ctrl_codes = ""
             if control and isinstance(control, dict):
                 ctrl_codes = str(control.get("CODES") or control.get("codes") or "").strip()
+            alphabet = response_tokens | set(answer_key)
+            folds_case = not ctrl_codes and len({t.upper() for t in alphabet}) < len(alphabet)
+            if folds_case:
+                # "a" and "A" are one answer; left apart, every lowercase answer scores as wrong.
+                answer_key = answer_key.upper()
+                rows = [
+                    [t.upper() if (t := str(c or "").strip()) in response_tokens else "" for c in row]
+                    for row in rows
+                ]
+                response_tokens = {t.upper() for t in response_tokens}
+            foreign = sorted(t for t in response_tokens if len(t) == 1 and not t.isascii())
+            if foreign:
+                raise AnalysisError(
+                    f"Kode respon '{', '.join(foreign)}' tidak bisa dipakai bersama kunci jawaban. "
+                    "Ganti dengan satu huruf atau angka biasa di berkas Anda."
+                )
             effective = ctrl_codes if ctrl_codes else ("".join(sorted(response_tokens)) or "A")
             invalid = sorted(t for t in response_tokens if len(t) != 1 or t not in effective)
             if invalid:
@@ -535,12 +554,18 @@ def build_matrix_gzip(
     labels: list[str] = []
     for i in range(n_persons):
         p_label = person_labels[i] if i < len(person_labels) else ""
-        p_str = str(p_label).strip() if p_label is not None else ""
+        # A line break inside a name would add a row to the matrix and shift everyone below it.
+        p_str = " ".join(str(p_label).splitlines()).strip() if p_label is not None else ""
         if not p_str:
             p_str = f"P{i+1:04d}"
         labels.append(p_str)
 
     namlen = max(1, max(len(l) for l in labels)) if labels else 1
+    if namlen * n_persons > MAX_LABEL_CHARS:
+        raise AnalysisError(
+            f"Kolom identitas peserta terlalu panjang (sampai {namlen} karakter). "
+            "Pakai nomor atau nama singkat, lalu unggah ulang berkasnya."
+        )
 
     prn_lines = [
         labels[i].ljust(namlen) + encoded_rows[i]
