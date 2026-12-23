@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.analysis import (
     MISFIT_THRESHOLD_DEFAULT,
@@ -29,6 +29,7 @@ from app.analysis import (
     PICK_DELETE_LIST_NAMES,
     anchors_from_positions,
     delete_list_from_positions,
+    delete_list_numbers,
     effective_item_labels,
     effective_person_labels,
     format_threshold,
@@ -55,6 +56,16 @@ templates.env.filters["id_num"] = id_num
 
 STATUS_KEYS = ("kept", "deleted", "lacking", "extreme_min", "extreme_max")
 BAND_X0, BAND_X1 = 10.0, 550.0
+
+# The upload and the matrix run to megabytes; both load on first access where they are needed.
+WITHOUT_BLOBS = (defer(Dataset.raw_gzip), defer(Dataset.matrix_gzip))
+
+WIB = datetime.timezone(datetime.timedelta(hours=7))
+
+
+def wib_label(epoch: int) -> str:
+    """Render an epoch in the users' time zone; the server clock is UTC."""
+    return datetime.datetime.fromtimestamp(epoch, WIB).strftime("%Y-%m-%d %H:%M WIB")
 
 
 def _clean_audit(person_rows: list[list[str]], rekap: dict[str, str]) -> dict[str, Any] | None:
@@ -272,13 +283,6 @@ def _mark_state(marks: dict[int, int], dataset_id: int, analysis_id: int) -> str
     return "belum"
 
 
-def _picker_context(dataset: Dataset) -> dict[str, Any]:
-    return {
-        "person_labels": effective_person_labels(dataset),
-        "picker_item_labels": effective_item_labels(dataset),
-    }
-
-
 def _do_retention_sweep() -> None:
     with SessionLocal() as db:
         retention_sweep(db)
@@ -325,7 +329,7 @@ def get_analysis_settings(
     if user is None:
         return RedirectResponse("/login", status_code=303)
 
-    dataset = db.execute(select(Dataset).where(Dataset.id == id)).scalar_one_or_none()
+    dataset = db.execute(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == id)).scalar_one_or_none()
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail="Dataset tidak ditemukan.")
 
@@ -348,7 +352,6 @@ def get_analysis_settings(
         inherit_anchors_id = newest.id
 
     context = _build_dataset_context(request, user, dataset)
-    context.update(_picker_context(dataset))
     context.update(
         {
             "params": params,
@@ -385,7 +388,7 @@ def get_dataset_picker(
     if user is None:
         return RedirectResponse("/login", status_code=303)
 
-    dataset = db.execute(select(Dataset).where(Dataset.id == id)).scalar_one_or_none()
+    dataset = db.execute(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == id)).scalar_one_or_none()
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail="Dataset tidak ditemukan.")
 
@@ -472,7 +475,7 @@ def post_dataset_analyze(
     if user is None:
         return RedirectResponse("/login", status_code=303)
 
-    dataset = db.execute(select(Dataset).where(Dataset.id == id)).scalar_one_or_none()
+    dataset = db.execute(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == id)).scalar_one_or_none()
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail="Dataset tidak ditemukan.")
 
@@ -481,7 +484,20 @@ def post_dataset_analyze(
 
     def settings_error(message: str) -> HTMLResponse:
         context = _build_dataset_context(request, user, dataset)
-        context.update(_picker_context(dataset))
+        shown = dict(PARAMS_DEFAULT)
+        if (mode or "").strip() in MODE_CHOICES:
+            shown["mode"] = mode.strip()
+        if (digits or "").strip() in ("1", "2", "3", "4"):
+            shown["digits"] = int(digits)
+        newest_id = db.scalar(
+            select(Analysis.id).where(Analysis.dataset_id == dataset.id).order_by(Analysis.id.desc()).limit(1)
+        )
+        inherit_id = None
+        for source in (inherit_anchors, newest_id):
+            entry = _inherited_anchors(db, dataset, source)
+            if entry is not None:
+                shown["anchors"], inherit_id = entry, int(source)
+                break
         anchor_map = {
             str(p).strip(): str(v).strip()
             for p, v in zip(anchor_pos or [], anchor_value or [])
@@ -489,7 +505,8 @@ def post_dataset_analyze(
         }
         context.update(
             {
-                "params": dict(PARAMS_DEFAULT),
+                "params": shown,
+                "inherit_anchors_id": inherit_id,
                 "misfit_input": f"{float(PARAMS_DEFAULT['misfit']):.2f}",
                 "submitted": {
                     "misfit": misfit,
@@ -498,6 +515,7 @@ def post_dataset_analyze(
                     "pd_pick": [str(x) for x in (pd_pick or [])],
                     "id_pick": [str(x) for x in (id_pick or [])],
                     "anchor_values": anchor_map,
+                    "inherit_anchors": bool(inherit_anchors),
                 },
                 "error": message,
                 "defaults": {
@@ -517,7 +535,10 @@ def post_dataset_analyze(
         return settings_error(str(exc))
 
     delete_lists: dict[str, dict] = {}
-    for key, upload in (("pdfile", pdfile), ("idfile", idfile)):
+    for key, upload, max_rows in (
+        ("pdfile", pdfile, dataset.n_persons),
+        ("idfile", idfile, dataset.n_items),
+    ):
         if upload is None:
             continue
         filename = (upload.filename or "").strip()
@@ -525,6 +546,7 @@ def post_dataset_analyze(
             continue
         try:
             delete_lists[key] = parse_delete_list(filename, upload.file.read())
+            delete_list_numbers(delete_lists[key]["text"], max_rows)
         except AnalysisError as exc:
             return settings_error(str(exc))
 
@@ -616,6 +638,7 @@ def get_analyses(
     stmt = (
         select(Analysis, Dataset)
         .join(Dataset, Analysis.dataset_id == Dataset.id)
+        .options(*WITHOUT_BLOBS)
         .where(
             Analysis.user_id == user.id,
             Analysis.status == "done",
@@ -629,9 +652,7 @@ def get_analyses(
     analyses = [
         {
             "id": analysis.id,
-            "created_at": datetime.datetime.fromtimestamp(
-                analysis.finished_at or analysis.created_at
-            ).strftime("%Y-%m-%d %H:%M"),
+            "created_at": wib_label(analysis.finished_at or analysis.created_at),
             "dataset_id": dataset.id,
             "dataset_filename": dataset.filename,
             "filename": dataset.filename,
@@ -672,7 +693,7 @@ def get_analysis(
     if analysis is None or analysis.user_id != user.id:
         raise HTTPException(status_code=404, detail="Analisis tidak ditemukan.")
 
-    dataset = db.scalar(select(Dataset).where(Dataset.id == analysis.dataset_id))
+    dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id))
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail="Dataset tidak ditemukan.")
 

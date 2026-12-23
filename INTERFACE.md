@@ -253,6 +253,9 @@ path already writes), and `write_inputs()` emits into the generated `analyze.CON
 | `MISSCORE` | emitted between `CODES` and `DATA` only when present and non-empty; it may be NUMERIC (a score value) or NON-NUMERIC (a character list whose characters count as missing), so a value like `E` is valid. Rejected only when it is neither a number nor a set of characters declared in `CODES` |
 | anything else (`NAME1`, `ITEM1`, `NI`, `NAMLEN`) | ignored: the web derives the layout from the uploaded data |
 
+Without a key (no `KEY1`, no key row) the matrix is stored re-lettered (A correct, B to E incorrect), so
+`write_inputs()` ignores `CODES` and a non-numeric `MISSCORE` there: they name characters that are no longer in the data.
+
 These rules live in ONE helper, `validate_control_directives()` in `app/analysis.py`, called by the upload route and by
 `write_inputs()`, so what the user is told at upload and what the analysis writes cannot drift apart. **Do not tighten
 `CODES` to `ABCDE` and do not force `MISSCORE` to numeric: both would reject control files the engine accepts.**

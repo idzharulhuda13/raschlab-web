@@ -759,6 +759,9 @@
       if (e.key === 'Escape' || e.key === 'Esc') {
         e.preventDefault();
         closeDialog();
+      } else if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'file') {
+        // The dialog sits inside the settings form: Enter in a field would start the analysis.
+        e.preventDefault();
       }
     });
 

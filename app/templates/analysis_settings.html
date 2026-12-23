@@ -123,7 +123,7 @@
 
     {% if inherit_anchors_id %}
     <div class="field field--toggle">
-      <input type="checkbox" id="inherit_anchors" name="inherit_anchors" value="{{ inherit_anchors_id }}" checked>
+      <input type="checkbox" id="inherit_anchors" name="inherit_anchors" value="{{ inherit_anchors_id }}"{% if not submitted or submitted.inherit_anchors %} checked{% endif %}>
       <label class="field-label" for="inherit_anchors">Bawa jangkar dari analisis sebelumnya</label>
       <p class="field-hint">Berkas jangkar: <span class="mono">{{ params.anchors.name }}</span> ({{ params.anchors.requested | id_num }} butir). Hilangkan centang untuk analisis tanpa jangkar; mengunggah berkas baru menimpa pilihan ini. Mengisi kolom nilai jangkar pada daftar butir juga menimpa pilihan ini.</p>
     </div>

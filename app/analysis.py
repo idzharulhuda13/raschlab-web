@@ -20,10 +20,11 @@ import os
 import re
 import tempfile
 import time
+from html import escape
 from typing import Any
 
 import numpy as np
-from sqlalchemy import delete, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app import auth
@@ -174,6 +175,31 @@ def parse_delete_list(filename: str, content: bytes) -> dict:
         "bytes": len(content),
         "content": content,
     }
+
+
+def delete_list_numbers(text: str, max_rows: int | None = None) -> set[int]:
+    """Entry numbers the engine will delete, read by its own rules (# lines skipped).
+
+    Errors name the line, never its content: a wrong file here may hold respondent names.
+    """
+    numbers: set[int] = set()
+    for line_no, line in enumerate(io.StringIO(text, newline=None), start=1):
+        if line.strip().startswith("#"):
+            continue
+        for token in line.split():
+            try:
+                number = int(token)
+            except ValueError as exc:
+                raise AnalysisError(
+                    f"Daftar hapus baris {line_no} bukan bilangan bulat. "
+                    "Tulis satu nomor per baris, tanpa koma atau judul kolom."
+                ) from exc
+            if max_rows is not None and not 1 <= number <= max_rows:
+                raise AnalysisError(
+                    f"Daftar hapus baris {line_no} memuat nomor di luar rentang 1 sampai {max_rows}."
+                )
+            numbers.add(number)
+    return numbers
 
 
 def parse_anchors(filename: str, content: bytes, item_labels: list[str]) -> dict:
@@ -667,6 +693,17 @@ def write_inputs(
             control = {}
     if not isinstance(control, dict):
         control = {}
+    if (
+        control
+        and dataset.kind == "delimited"
+        and not control.get("KEY1")
+        and key == "A" * dataset.n_items
+        and codes != str(control.get("CODES") or "").strip()
+    ):
+        # Without a key the matrix is stored re-lettered (A correct, B-E incorrect), so directives
+        # naming the uploaded characters no longer describe it. A numeric MISSCORE still does.
+        misscore = str(control.get("MISSCORE") or "").strip()
+        control = {"MISSCORE": misscore} if _is_number(misscore) else {}
 
     honoured = validate_control_directives(control, dataset.n_items, codes)
     if "KEY1" in honoured:
@@ -792,12 +829,7 @@ def run_for_dataset(
         if not anchors_map:
             stored_anchors = None
         else:
-            deleted_items = set()
-            idfile_entry = lists.get("idfile")
-            if idfile_entry is not None:
-                for token in str(idfile_entry.get("text") or "").split():
-                    if re.fullmatch(r"[+-]?\d+", token):
-                        deleted_items.add(int(token))
+            deleted_items = delete_list_numbers((lists.get("idfile") or {}).get("text") or "")
             stored_anchors = {
                 **stored_anchors,
                 "requested": len(anchors_map),
@@ -841,7 +873,8 @@ def run_for_dataset(
                     continue
                 dest_path = os.path.join(td, dest_name)
                 with open(dest_path, "wb") as f:
-                    f.write(entry.get("content") or entry["text"].encode("utf-8"))
+                    # Decoded text, not the raw upload: the engine reads plain UTF-8 and rejects a BOM.
+                    f.write(entry["text"].encode("utf-8"))
                 list_paths[key] = os.path.abspath(dest_path)
 
             anchors_path = None
@@ -869,13 +902,16 @@ def run_for_dataset(
                         idfile_path=list_paths.get("idfile"),
                         anchors_path=anchors_path,
                     )
-            except (SystemExit, Exception) as exc:
+            except SystemExit as exc:
                 err_text = stderr_buf.getvalue()
                 err_lines = [line.strip() for line in err_text.splitlines() if line.strip()]
-                last_err = err_lines[-1] if err_lines else str(exc)
-                if not last_err:
-                    last_err = "kesalahan mesin"
+                last_err = err_lines[-1] if err_lines else "kesalahan mesin"
                 raise AnalysisError(f"Analisis gagal dijalankan mesin: {last_err[:1000]}") from exc
+            except Exception as exc:
+                logger.exception("Mesin berhenti tak terduga pada analisis %s", analysis.id)
+                raise AnalysisError(
+                    "Analisis gagal dijalankan mesin: terjadi kesalahan internal. Coba jalankan ulang."
+                ) from exc
 
             elapsed_ms = int((time.perf_counter() - start_perf) * 1000)
 
@@ -902,11 +938,9 @@ def run_for_dataset(
                 ("pdfile", "input_pdfile.TXT"),
                 ("idfile", "input_idfile.TXT"),
             ):
-                list_path = list_paths.get(key)
-                if list_path is None:
+                if key not in list_paths:
                     continue
-                with open(list_path, "rb") as f:
-                    raw_list_bytes = f.read()
+                raw_list_bytes = lists[key].get("content") or lists[key]["text"].encode("utf-8")
                 files_to_insert.append(
                     AnalysisFile(
                         analysis_id=analysis.id,
@@ -928,7 +962,11 @@ def run_for_dataset(
     except (Exception, SystemExit) as exc:
         db.rollback()
         analysis.status = "failed"
-        analysis.error = str(exc)
+        if isinstance(exc, AnalysisError):
+            analysis.error = str(exc)
+        else:
+            logger.exception("Analisis %s gagal", analysis.id)
+            analysis.error = "Analisis gagal karena kesalahan internal. Coba jalankan ulang."
         analysis.finished_at = now_epoch()
         db.commit()
         return analysis
@@ -976,8 +1014,8 @@ def mark_analysis(db: Session, analysis: Analysis, marked: bool) -> None:
 
     At most one analysis per dataset carries the mark, and the invariant lives here rather than in
     a constraint because the same models build the SQLite test schema while production is Postgres.
-    Marking demotes every sibling of the dataset in the same commit as the mark itself, so a reader
-    can never catch two marked rows between the two statements. The timestamp records when the run
+    Marking and demoting every sibling is ONE statement that reads the stored mark, not the loaded
+    object, so two marks racing on different instances still leave exactly one row. The timestamp records when the run
     was marked and is never refreshed: calling this on an already marked analysis changes nothing.
     Clearing the mark never touches the siblings, because unmarking one run says nothing about
     which other run should take over.
@@ -987,14 +1025,17 @@ def mark_analysis(db: Session, analysis: Analysis, marked: bool) -> None:
         db.commit()
         return
 
-    already_marked = analysis.primary_at is not None
     db.execute(
         update(Analysis)
-        .where(Analysis.dataset_id == analysis.dataset_id, Analysis.id != analysis.id)
-        .values(primary_at=None)
+        .where(Analysis.dataset_id == analysis.dataset_id)
+        .values(
+            primary_at=case(
+                (Analysis.id == analysis.id, func.coalesce(Analysis.primary_at, now_epoch())),
+                else_=None,
+            )
+        )
+        .execution_options(synchronize_session=False)
     )
-    if not already_marked:
-        analysis.primary_at = now_epoch()
     db.commit()
 
 
@@ -1131,14 +1172,16 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
         user = db.scalar(select(User).where(User.id == analysis.user_id))
         if user is None or not user.email:
             continue
-        dataset = db.scalar(select(Dataset).where(Dataset.id == analysis.dataset_id))
-        filename = dataset.filename if dataset else "berkas pengukuran"
+        filename = (
+            db.scalar(select(Dataset.filename).where(Dataset.id == analysis.dataset_id))
+            or "berkas pengukuran"
+        )
         days_left = max(1, (analysis.expires_at - now) // 86400)
 
         subject = "Pemberitahuan Masa Simpan Hasil Analisis RaschLab"
         html = (
             f"<p>Halo,</p>"
-            f"<p>Hasil analisis Rasch untuk berkas <strong>{filename}</strong> akan kedaluwarsa "
+            f"<p>Hasil analisis Rasch untuk berkas <strong>{escape(filename)}</strong> akan kedaluwarsa "
             f"dan dihapus dalam {days_left} hari.</p>"
             f"<p>Hasil analisis disimpan selama {RETENTION_DAYS} hari. "
             f"Silakan unduh atau tinjau kembali hasil analisis Anda sebelum batas waktu berakhir.</p>"
@@ -1150,12 +1193,21 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
             f"Hasil analisis disimpan selama {RETENTION_DAYS} hari. "
             f"Silakan unduh atau tinjau kembali hasil analisis Anda sebelum batas waktu berakhir."
         )
+        # Claim before sending: every instance sweeps, and only one of them may win this row.
+        claimed = db.execute(
+            update(Analysis)
+            .where(Analysis.id == analysis.id, Analysis.notice_sent_at.is_(None))
+            .values(notice_sent_at=now)
+        ).rowcount
+        db.commit()
+        if not claimed:
+            continue
         try:
             auth.send_email(to=user.email, subject=subject, html=html, text=text)
-            analysis.notice_sent_at = now
-            db.commit()
             notified_count += 1
         except Exception:
+            analysis.notice_sent_at = None
+            db.commit()
             logger.exception(
                 "Gagal mengirim surel pemberitahuan retensi analisis %s", analysis.id
             )
