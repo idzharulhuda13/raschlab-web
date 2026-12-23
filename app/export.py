@@ -1,6 +1,8 @@
 """Module for exporting RaschLab analysis tables to XLSX format."""
 
 import io
+import re
+import zipfile
 import openpyxl
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -46,6 +48,7 @@ SUBSUBTES_NUMERIC = {i: "summary" for i in range(len(SUBSUBTES_SUMMARY_COLUMNS))
 TABULASI_SUMMARY_NUMERIC = {3: "int", 5: "int", 7: "int"}
 TABULASI_ITEM_NUMERIC = {2: "int", 6: "int", 7: "float"}
 TABLE_NUMERIC = {"ringkasan": SUMMARY_NUMERIC, "wright": WRIGHT_NUMERIC, "frekuensi": FREQ_NUMERIC, "subsubtes": SUBSUBTES_NUMERIC, "tabulasi": TABULASI_SUMMARY_NUMERIC, "tabulasi_butir": TABULASI_ITEM_NUMERIC}
+FORMULA_CELL_RE = re.compile(rb"<c ([^>]*)><f>([^<]*)</f><v ?(?:/>|></v>)</c>")
 EXPORT_MAX_ROWS = 1_048_000
 EXPORT_MAX_CELLS = 2_500_000
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -131,6 +134,24 @@ def place_by_header(stored_names: list[str], row: list[str], engine_names: list[
     return placed
 
 
+def _formulas_to_text(workbook: io.BytesIO) -> bytes:
+    """Turn every formula cell of the engine's workbook back into text.
+
+    The engine stores a leading "=" as a live formula and writes none of its own, so each one is a
+    label from the uploaded file. Edited as XML: reopening a large workbook takes longer than a request may.
+    """
+    out = io.BytesIO()
+    with zipfile.ZipFile(workbook) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            part = src.read(info)
+            if info.filename.startswith("xl/worksheets/"):
+                part = FORMULA_CELL_RE.sub(
+                    rb'<c \1 t="inlineStr"><is><t xml:space="preserve">=\2</t></is></c>', part
+                )
+            dst.writestr(info, part)
+    return out.getvalue()
+
+
 def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] | None = None) -> bytes:
     """Build the combined XLSX workbook and return its bytes (plus subsubtes when stored)."""
     if tables is None:
@@ -203,16 +224,7 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
         ),
     )
     if any(str(cell).startswith("=") for rows in tables.values() for row in rows for cell in row):
-        # The engine stores a leading "=" as a live formula. It writes no formula of its own, so every
-        # one found here is a label from the uploaded file and goes back to text.
-        wb = openpyxl.load_workbook(buf)
-        for ws in wb:
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.data_type == "f":
-                        cell.data_type = "s"
-        buf = io.BytesIO()
-        wb.save(buf)
+        return _formulas_to_text(buf)
     return buf.getvalue()
 
 
