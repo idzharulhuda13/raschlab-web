@@ -3,6 +3,7 @@
 import io
 import openpyxl
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
@@ -43,7 +44,7 @@ SUBSUBTES_NUMERIC = {i: "summary" for i in range(len(SUBSUBTES_SUMMARY_COLUMNS))
 # Counts and the two measured columns are real numbers in Excel; the item-number
 # lists stay raw text so "23, 24" keeps its shape.
 TABULASI_SUMMARY_NUMERIC = {3: "int", 5: "int", 7: "int"}
-TABULASI_ITEM_NUMERIC = {6: "int", 7: "float"}
+TABULASI_ITEM_NUMERIC = {2: "int", 6: "int", 7: "float"}
 TABLE_NUMERIC = {"ringkasan": SUMMARY_NUMERIC, "wright": WRIGHT_NUMERIC, "frekuensi": FREQ_NUMERIC, "subsubtes": SUBSUBTES_NUMERIC, "tabulasi": TABULASI_SUMMARY_NUMERIC, "tabulasi_butir": TABULASI_ITEM_NUMERIC}
 EXPORT_MAX_ROWS = 1_048_000
 EXPORT_MAX_CELLS = 2_500_000
@@ -61,7 +62,7 @@ def build_xlsx(sheet_title: str, rows: list[list[str]], header_rows: int, numeri
     for r_idx, row in enumerate(rows):
         row_cells = []
         for c_idx, raw in enumerate(row):
-            value = "" if raw is None else str(raw)
+            value = "" if raw is None else ILLEGAL_CHARACTERS_RE.sub("", str(raw))
             if r_idx < header_rows:
                 row_cells.append(WriteOnlyCell(ws, value=value or None))
                 continue
@@ -142,7 +143,7 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
         stored = tables.get(filename) or []
         if not stored or all(not any(str(cell).strip() for cell in row) for row in stored):
             return None
-        return stored
+        return [[ILLEGAL_CHARACTERS_RE.sub("", str(cell)) for cell in row] for row in stored]
 
     item_stored = _get_stored("butir")
     person_stored = _get_stored("responden")
@@ -201,6 +202,17 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
             else None
         ),
     )
+    if any(str(cell).startswith("=") for rows in tables.values() for row in rows for cell in row):
+        # The engine stores a leading "=" as a live formula. It writes no formula of its own, so every
+        # one found here is a label from the uploaded file and goes back to text.
+        wb = openpyxl.load_workbook(buf)
+        for ws in wb:
+            for row in ws.iter_rows():
+                for cell in row:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+        buf = io.BytesIO()
+        wb.save(buf)
     return buf.getvalue()
 
 

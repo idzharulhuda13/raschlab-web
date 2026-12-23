@@ -65,13 +65,12 @@
   /**
    * Inverse of formatIdNum used for sorting numeric table cells.
    * Strips thousand separator periods and translates comma back to period.
+   * NaN for a blank or non-numeric cell, which the sort keeps last in both directions.
    */
   function parseNumericCell(value) {
-    if (!value) return 0;
     var cleaned = String(value).trim().replace(/%/g, '');
     cleaned = cleaned.replace(/\./g, '').replace(',', '.');
-    var n = parseFloat(cleaned);
-    return isNaN(n) ? 0 : n;
+    return parseFloat(cleaned);
   }
 
   /**
@@ -384,7 +383,7 @@
 
         var targetUrl = new URL(href, window.location.href);
         var targetParams = {};
-        ['view', 'q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
+        ['view', 'q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'over_se', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
           if (targetUrl.searchParams.has(key)) {
             targetParams[key] = targetUrl.searchParams.get(key);
           }
@@ -490,7 +489,8 @@
       } else {
         var numA = parseNumericCell(textA);
         var numB = parseNumericCell(textB);
-        cmp = numA - numB;
+        if (isNaN(numA) !== isNaN(numB)) return isNaN(numA) ? 1 : -1;
+        cmp = isNaN(numA) ? 0 : numA - numB;
       }
 
       if (cmp === 0) {
@@ -570,7 +570,7 @@
 
         var params = {};
         var currentParams = new URLSearchParams(window.location.search);
-        ['q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
+        ['q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'over_se', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
           if (currentParams.has(key)) {
             params[key] = currentParams.get(key);
           }

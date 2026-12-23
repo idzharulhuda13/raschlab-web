@@ -91,8 +91,8 @@ function initSortableTables() {
 
         let comparison = 0;
         if (isNumber) {
-          const numA = parseFloat(valA.replace(/[\s%]/g, '')) || 0;
-          const numB = parseFloat(valB.replace(/[\s%]/g, '')) || 0;
+          const numA = parseFloat(valA.replace(/[\s%]/g, '').replace(',', '.')) || 0;
+          const numB = parseFloat(valB.replace(/[\s%]/g, '').replace(',', '.')) || 0;
           comparison = numA - numB;
         } else {
           comparison = valA.localeCompare(valB, undefined, { sensitivity: 'base' });

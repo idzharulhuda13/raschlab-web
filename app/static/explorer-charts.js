@@ -237,7 +237,6 @@
     var LABEL_BOX_W = 38;
     var LABEL_PITCH = 46;
     var ITEM_TOP = 54;
-    var LABEL_ROWS_MAX = 12;
     var itemRows = [];
     for (var rIdx = 0; rIdx < bins.length; rIdx++) {
       var binEntries = String(bins[rIdx][3] || '').trim().split(/\s+/).filter(Boolean);
@@ -256,6 +255,8 @@
       gridX.push(Math.round(gx));
     }
     if (gridX.length === 0) gridX.push(Math.round(marginL + plotWidth / 2));
+    // 12 rows per column, more only when the test is too long for the grid: no item may go undrawn.
+    var LABEL_ROWS_MAX = Math.max(12, Math.ceil(itemRows.length / gridX.length));
     var columnOf = [];
     for (var cInit = 0; cInit < gridX.length; cInit++) columnOf.push([]);
     var tallestColumn = 1;
@@ -865,7 +866,7 @@
       totalPersons += count;
       if (count > maxPersons) maxPersons = count;
     }
-    var stepStr = payload.step || '0.25';
+    var stepStr = formatNum(payload.step || '0.25');
 
     var svgWidth = 860, svgHeight = 210, marginL = 68, marginR = 25;
     var topMargin = 34, bottomMargin = 48, baselineY = svgHeight - bottomMargin;
@@ -877,13 +878,13 @@
 
     var svg = svgEl('svg', {
       role: 'img',
-      'aria-label': 'Histogram sebaran partisipan: rentang ' + minM.toFixed(2) + ' hingga ' + maxM.toFixed(2) +
-        ' logit, ' + totalPersons + ' partisipan non-ekstrem, lebar bin ' + stepStr + ' logit',
+      'aria-label': 'Histogram sebaran partisipan: rentang ' + formatNum(minM.toFixed(2)) + ' hingga ' + formatNum(maxM.toFixed(2)) +
+        ' logit, ' + formatNum(totalPersons) + ' partisipan non-ekstrem, lebar bin ' + stepStr + ' logit',
       viewBox: '0 0 ' + svgWidth + ' ' + svgHeight, width: '100%', height: svgHeight,
       style: 'min-width: ' + svgWidth + 'px; height: auto; display: block;'
     });
     svg.appendChild(svgEl('title', null,
-      'Histogram sebaran partisipan (rentang ' + minM.toFixed(2) + ' sampai ' + maxM.toFixed(2) + ' logit)'));
+      'Histogram sebaran partisipan (rentang ' + formatNum(minM.toFixed(2)) + ' sampai ' + formatNum(maxM.toFixed(2)) + ' logit)'));
     svg.appendChild(svgEl('text', {
       x: marginL, y: 18, 'font-family': fontUi, 'font-size': '12', fill: muted
     }, 'Populasi: partisipan non-ekstrem | Lebar bin: ' + stepStr + ' logit'));
@@ -899,7 +900,7 @@
         x: marginL + b * curBinW + (curBinW - barW) / 2, y: baselineY - barH,
         width: barW, height: barH, fill: accent, rx: 1, 'data-hist-bar': bins[b][0]
       });
-      rect.appendChild(svgEl('title', null, bins[b][0] + ' logit: ' + barCount + ' partisipan'));
+      rect.appendChild(svgEl('title', null, formatNum(bins[b][0]) + ' logit: ' + formatNum(barCount) + ' partisipan'));
       barFrag.appendChild(rect);
     }
     barGroup.appendChild(barFrag);
@@ -922,7 +923,7 @@
       axisFrag.appendChild(svgEl('text', {
         x: marginL - 10, y: yPos + 4, 'text-anchor': 'end',
         'font-family': fontMono, 'font-size': '12', fill: muted
-      }, String(yVal)));
+      }, formatNum(yVal)));
     }
     for (var t = 0; t < bins.length; t++) {
       var m = parseFloat(bins[t][0]), tickX = marginL + t * curBinW + curBinW / 2;
@@ -931,7 +932,7 @@
         axisFrag.appendChild(svgEl('text', {
           x: tickX, y: baselineY + 20, 'text-anchor': 'middle',
           'font-family': fontMono, 'font-size': '12', fill: ink
-        }, bins[t][0]));
+        }, formatNum(bins[t][0])));
       }
     }
     axisFrag.appendChild(svgEl('text', {
