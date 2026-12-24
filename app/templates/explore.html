@@ -77,6 +77,7 @@
       </form>
       {% endif %}
       {% if not share_mode %}
+      <a class="btn btn--secondary" href="/analyses/{{ analysis.id }}/ringkasan.pdf" aria-label="Unduh ringkasan PDF paling banyak dua halaman">Unduh ringkasan PDF</a>
       <details class="share-menu"{% if share_new_url or share_error %} open{% endif %}>
         <summary class="btn btn--secondary">Bagikan</summary>
         <div class="share-panel">

@@ -826,3 +826,21 @@ Replaces the F21 DOM description while preserving the POST contract byte for byt
 - Chosen chips: chips in `#picker-chosen` contain 44px removal buttons (`.chip-remove`); anchors chip row carries number inputs for anchor values with direct synchronization to `anchor_value` hidden carriers.
 - Anchor marked without value: an anchor chip whose value is empty displays "belum ada nilai" and is not counted in `.pick-summary` (the summary counts anchors with values only), but retains the item in the list so the user can enter a value.
 
+## F23: Two-page PDF summary (24 Dec 2026)
+
+- Route: `GET /analyses/{id}/ringkasan.pdf`, owner only. Closed gate, anonymous or non-owner gives 404; an analysis that is
+  not `done` gives 303 to `/analyses/{id}`. Not offered on share links or the public demo.
+- `app/summary_pdf.py` builds every number and variable sentence from the stored tables (`load_tables`) and the
+  analysis's own `misfit` setting. The engine is never run again. `app/summary_pdf.typ` holds layout and fixed text.
+- Rendering uses the `typst` wheel with the bundled fonts in `app/fonts/`; no system package, no network.
+- Tables written by older engines (no `STATUS`, no `SUBSUBTES`, unmeasured persons absent) give the same summary.
+- Options come from the characters in the stored option table. One counts as an option when it is a key or at least 5% of
+  one item's answers chose it; the rest are reported as answers outside the options. An option letter that nobody chose on
+  any item is not in the stored tables and so is not listed.
+- At most two pages: `render_pdf` uses smaller text, then drops the page break before the map, until it fits.
+- Without an answer key the matrix is stored re-lettered, so the summary makes no claim about distractors.
+- 422 with the reason on `summary_unavailable.html`: fewer than 30 measured persons, an item without a finite difficulty
+  (everybody right, everybody wrong, nobody answered), or incomplete stored tables. 429 after 30 downloads per hour.
+- `tests/fixtures/summary_demo_expected.json` is the content produced by the original report script for the synthetic
+  demo data. Do not regenerate it from the app.
+- Verification: the full suite plus `tests/test_summary_pdf.py`.
