@@ -2,7 +2,10 @@
 
 import re
 
+import pytest
+
 from app.auth import COOKIE_NAME
+import app.auth as auth_module
 import app.db as db_module
 
 FIRST = "password-pertama-1"
@@ -71,3 +74,34 @@ def test_health_db_does_not_publish_the_driver_error(client, monkeypatch, caplog
     assert response.status_code == 200
     assert response.json() == {"db": "error"}
     assert "db.internal" in caplog.text
+
+
+def _before_first(monkeypatch, name, action):
+    """Run ``action`` once, right before the first call of ``app.auth.<name>``: a request that got in between."""
+    real, pending = getattr(auth_module, name), [action]
+
+    def wrapped(*args):
+        if pending:
+            pending.pop()()
+        return real(*args)
+
+    monkeypatch.setattr(auth_module, name, wrapped)
+
+
+@pytest.mark.parametrize("moment", ["hash_password", "_issue_verify"])
+def test_verifying_during_a_second_sign_up_keeps_the_owners_password(client, sent_emails, monkeypatch, moment):
+    client.post("/register", data={"email": "a@example.test", "password": FIRST})
+    token = _token(sent_emails[-1][2], "verify")
+    _before_first(monkeypatch, moment, lambda: client.post("/verify", data={"token": token}))
+    client.post("/register", data={"email": "a@example.test", "password": SECOND})
+
+    assert COOKIE_NAME not in _login(client, SECOND).cookies
+    assert COOKIE_NAME in _login(client, FIRST).cookies
+
+
+def test_two_first_sign_ups_at_once_are_not_a_server_error(client, sent_emails, monkeypatch):
+    data = {"email": "a@example.test", "password": FIRST}
+    _before_first(monkeypatch, "now_epoch", lambda: client.post("/register", data=data))
+    response = client.post("/register", data=data, follow_redirects=False)
+    assert (response.status_code, response.headers["location"]) == (303, "/register?msg=sent")
+    assert len(sent_emails) == 1

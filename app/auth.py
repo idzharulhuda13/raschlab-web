@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Form, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -207,6 +208,9 @@ def post_register(
             status_code=200,
         )
     norm_email = _norm(email)
+    # Hashing is slow: do it before reading the account, and for every caller, so the response time
+    # does not tell a known address from a new one either.
+    password_hash = hash_password(password)
     user = db.execute(select(User).where(User.email_normalized == norm_email)).scalar_one_or_none()
     if user is not None:
         if user.verified_at is not None:
@@ -217,8 +221,17 @@ def post_register(
             return RedirectResponse("/register?msg=sent", 303)
         # Nobody has proven this address yet, so the latest sign-up decides the password. Keeping
         # the first one would verify the account under a password its owner may never have typed.
-        user.password_hash = hash_password(password)
         raw = _issue_verify(db, user)
+        # The owner may confirm the address between the read above and this write, and a verified
+        # account keeps its password. Tokens first, then the user row: the same lock order as /verify.
+        still_open = db.execute(
+            update(User)
+            .where(User.id == user.id, User.verified_at.is_(None))
+            .values(password_hash=password_hash)
+        ).rowcount
+        if not still_open:
+            db.rollback()
+            return RedirectResponse("/register?msg=sent", 303)
         db.commit()
         try:
             _send_verify(user, raw)
@@ -228,12 +241,17 @@ def post_register(
     new_user = User(
         email=email,
         email_normalized=norm_email,
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         created_at=now_epoch(),
         verified_at=None,
     )
     db.add(new_user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # The same address was signed up in this very moment; that request sends the email.
+        db.rollback()
+        return RedirectResponse("/register?msg=sent", 303)
     db.refresh(new_user)
     raw = _issue_verify(db, new_user)
     db.commit()
