@@ -260,14 +260,25 @@ def test_attributes_openpyxl_keeps_of_every_row_add_up(monkeypatch):
     def with_rows(row: bytes) -> bytes:
         return _xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", row * 1_000 + b"</sheetData>"))
 
-    assert parse_xlsx(with_rows(b'<row spans="1:2"/>')).rows == [["1"]]  # these two it does not keep
+    # Every row Excel saves looks like this, and openpyxl keeps nothing of it.
+    excel = b'<row spans="1:2" xmlns:x="http://schemas.microsoft.com/ac" x:dyDescent="0.25"/>'
+    assert parse_xlsx(with_rows(excel)).rows == [["1"]]
     with pytest.raises(StorageError, match="terlalu besar"):
         parse_xlsx(with_rows(b'<row ht="15"/>'))
 
 
-def test_too_many_different_names_are_refused():
-    """The parser remembers every name it has seen, also those in rows already freed."""
-    rows = b"".join(b"<row><c a%d=''/></row>" % i for i in range(parsers.XLSX_MAX_NAMES + 1))
+@pytest.mark.parametrize("row, kept", [('<row ht="15"/>', 310), ('<row ht="%s"/>' % ("\U0001f600" + "x" * 400), 1_949)], ids=["ordinary", "emoji"])
+def test_a_kept_row_is_counted_at_what_it_takes(row, kept):
+    """Bytes per row measured in openpyxl; counting less would let that much more through."""
+    gauge = parsers._XlsxGauge()
+    gauge.feed(f'<worksheet xmlns="{parsers.XLSX_NS}"><sheetData>{row}'.encode())
+    assert kept <= gauge.row_attributes <= 1.5 * kept
+
+
+@pytest.mark.parametrize("count, length", [(10_001, 1), (110, 10_000)], ids=["many", "long"])
+def test_names_the_parser_remembers_add_up(count, length):
+    """It keeps every distinct name, also those in rows already freed."""
+    rows = b"".join(b"<row><c %s%d=''/></row>" % (b"a" * length, i) for i in range(count))
     with pytest.raises(StorageError, match="terlalu besar"):
         parse_xlsx(_xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", rows + b"</sheetData>")))
 
@@ -288,6 +299,13 @@ def test_a_sheet_listed_many_times_is_opened_once(monkeypatch):
     )
     assert parse_xlsx(raw).rows == [["1"]]
     assert opened == ["Sheet"]
+
+
+def test_broken_link_to_another_sheet_does_not_matter():
+    link = b'</sheets>', b'<sheet xmlns:r="%s" name="Rusak" sheetId="9" r:id="rId99"/></sheets>'
+    office = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    raw = _edit(_xlsx(SMALL), "xl/workbook.xml", lambda xml: xml.replace(link[0], link[1] % office))
+    assert parse_xlsx(raw).rows == [["1"]]
 
 
 @pytest.mark.parametrize(
