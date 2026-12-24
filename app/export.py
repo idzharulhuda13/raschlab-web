@@ -5,7 +5,6 @@ import re
 import zipfile
 import openpyxl
 from openpyxl.cell import WriteOnlyCell
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
@@ -48,6 +47,8 @@ SUBSUBTES_NUMERIC = {i: "summary" for i in range(len(SUBSUBTES_SUMMARY_COLUMNS))
 TABULASI_SUMMARY_NUMERIC = {3: "int", 5: "int", 7: "int"}
 TABULASI_ITEM_NUMERIC = {2: "int", 6: "int", 7: "float"}
 TABLE_NUMERIC = {"ringkasan": SUMMARY_NUMERIC, "wright": WRIGHT_NUMERIC, "frekuensi": FREQ_NUMERIC, "subsubtes": SUBSUBTES_NUMERIC, "tabulasi": TABULASI_SUMMARY_NUMERIC, "tabulasi_butir": TABULASI_ITEM_NUMERIC}
+# What XML 1.0 cannot carry. openpyxl's own pattern misses the last two.
+ILLEGAL_CHARACTERS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 FORMULA_CELL_RE = re.compile(rb"<c ([^>]*)><f>([^<]*)</f><v ?(?:/>|></v>)</c>")
 EXPORT_MAX_ROWS = 1_048_000
 EXPORT_MAX_CELLS = 2_500_000
@@ -157,6 +158,12 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
     if tables is None:
         tables = load_tables(analysis)
 
+    # Clean before anything looks at the cells: a control character in front of "=" would hide a formula.
+    tables = {
+        name: [[ILLEGAL_CHARACTERS_RE.sub("", str(cell)) for cell in row] for row in rows]
+        for name, rows in tables.items()
+    }
+
     def _get_stored(table_key: str) -> list[list[str]] | None:
         filename = TABLE_KEYS.get(table_key)
         if not filename:
@@ -164,7 +171,7 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
         stored = tables.get(filename) or []
         if not stored or all(not any(str(cell).strip() for cell in row) for row in stored):
             return None
-        return [[ILLEGAL_CHARACTERS_RE.sub("", str(cell)) for cell in row] for row in stored]
+        return stored
 
     item_stored = _get_stored("butir")
     person_stored = _get_stored("responden")

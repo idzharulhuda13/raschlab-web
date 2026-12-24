@@ -925,10 +925,12 @@
         'font-family': fontMono, 'font-size': '12', fill: muted
       }, formatNum(yVal)));
     }
+    var lastBin = bins.length - 1;
     for (var t = 0; t < bins.length; t++) {
       var m = parseFloat(bins[t][0]), tickX = marginL + t * curBinW + curBinW / 2;
       var isMajor = Math.abs(m - Math.round(m)) < 0.01;
-      if (isMajor || t === 0 || t === bins.length - 1) {
+      // Both ends are always named; a whole number too close to one of them gives way.
+      if (t === 0 || t === lastBin || (isMajor && Math.min(t, lastBin - t) * curBinW >= 40)) {
         axisFrag.appendChild(svgEl('text', {
           x: tickX, y: baselineY + 20, 'text-anchor': 'middle',
           'font-family': fontMono, 'font-size': '12', fill: ink

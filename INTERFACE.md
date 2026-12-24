@@ -624,7 +624,7 @@ page that also draws the map the histogram stayed in the light palette while the
 (the measured symptom: bar `rgb(14,90,71)` under `data-theme="dark"` with `--accent` already `#63D8A8`).
 
 **Invariant the tests enforce.** The histogram repeats the map payload's person counts, bin for bin. Those are
-`NR_PERSON` minus the persons whose MEASURE is blank (the engine files them under the 0.0 bin), so
+the persons of the bin whose MEASURE is filled in the person table, which can be fewer than `NR_PERSON`, so
 `build_person_histogram` must never re-bin.
 ## F10: audit-fix batch — the listed rows are read-only (2026-09-26)
 

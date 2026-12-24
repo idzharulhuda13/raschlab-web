@@ -383,7 +383,7 @@
 
         var targetUrl = new URL(href, window.location.href);
         var targetParams = {};
-        ['view', 'q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'over_se', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
+        ['view', 'q_item', 'q_person', 'page_item', 'page_person', 'from', 'to', 'q_tab', 'page_tab', 'page_option'].forEach(function (key) {
           if (targetUrl.searchParams.has(key)) {
             targetParams[key] = targetUrl.searchParams.get(key);
           }

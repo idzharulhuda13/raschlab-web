@@ -145,13 +145,14 @@ def build_wright_payload(
 ) -> dict[str, Any]:
     """Parse raw CSV rows into client-facing Wright map schema 1 structure.
 
-    Persons without a measure (extreme, deleted, no answers) sit in the engine's 0.0 bin; given the
-    person table they are taken out of the counts, so the map covers the same persons as PERSON COUNT.
+    The engine also counts persons without a measure (extreme, deleted, no answers). Given the person
+    table only the measured ones are counted, so the map covers the same persons as PERSON COUNT, also
+    for runs stored by an engine that left those persons out of the table altogether.
     """
     if not wright_rows or not wright_rows[0] or wright_rows[0][0] != "MEASURE":
         raise ExplorerDataError("Header MEASURE tidak ditemukan pada baris pertama peta Wright.")
 
-    unmeasured = {row[0].strip() for row in (person_rows or [])[2:] if len(row) > 3 and not row[3].strip()}
+    measured = {row[0].strip() for row in (person_rows or [])[2:] if len(row) > 3 and row[3].strip()}
     bins: list[list[str]] = []
     for row in wright_rows:
         if not row:
@@ -161,8 +162,8 @@ def build_wright_payload(
         except (ValueError, TypeError):
             continue
         nr_person = (row[1].strip() if len(row) > 1 else "") or "0"
-        if unmeasured and len(row) > 6:
-            nr_person = str(int(nr_person) - len(unmeasured.intersection(row[6].split())))
+        if measured and len(row) > 6:
+            nr_person = str(len(measured.intersection(row[6].split())))
         nr_item = (row[3].strip() if len(row) > 3 else "") or "0"
         item_entries = row[7] if len(row) > 7 else ""
         bins.append([row[0], nr_person, nr_item, item_entries])

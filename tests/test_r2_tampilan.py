@@ -413,3 +413,57 @@ def test_js_compare_tab_request_keeps_the_se_filter_of_the_url():
     """)
     assert len(got) == 1
     assert "over_se=1" in got[0]
+
+
+# --- second reader ------------------------------------------------------------
+
+
+def _csv(rows: list[list[str]]) -> str:
+    out = io.StringIO()
+    csv.writer(out).writerows(rows)
+    return out.getvalue()
+
+
+def test_control_character_does_not_hide_a_formula_in_the_workbook(client, full):
+    rows = _rows(full["item_table_15.1.csv"])
+    rows[2][13] = '\x01=HYPERLINK("http://contoh.test","klik")'
+    aid = _seed_done(_create_authenticated_user(client), "f.csv", {**full, "item_table_15.1.csv": _csv(rows)})
+    body = client.get(f"/analyses/{aid}/export?table=semua").content
+    cell = openpyxl.load_workbook(io.BytesIO(body))["15.1"]["N3"]
+    assert (cell.value[:10], cell.data_type) == ("=HYPERLINK", "s")
+
+
+def test_label_with_a_noncharacter_still_makes_a_readable_workbook(full):
+    rows = _rows(full["item_table_15.1.csv"])
+    rows[2][13] = "Soal\uffff1"
+    assert openpyxl.load_workbook(io.BytesIO(build_xlsx("butir", rows, 2))).active["N3"].value == "Soal1"
+
+
+def test_histogram_of_an_older_run_leaves_out_persons_missing_from_the_table(client, full):
+    """Older engines wrote no STATUS column and no row at all for an extreme person."""
+    person = _rows(full["person_table.csv"])
+    old = [row[:-1] for row in person[:2]] + [row[:-1] for row in person[2:] if row[3]]
+    aid = _seed_done(_create_authenticated_user(client), "lama.csv", {**full, "person_table.csv": _csv(old)})
+    page = client.get(f"/analyses/{aid}/explore?view=partisipan").text
+    hist = json.loads(page.split('id="partisipan-hist-data">')[1].split("</script>")[0])
+    assert len(old) < len(person)
+    assert hist["total"] == len(old) - 2
+
+
+AXIS_JS = """
+  load('explorer.js'); load('explorer-charts.js');
+  const bins = [];
+  for (let k = LO; k <= HI; k++) bins.push([(k * 0.25).toFixed(2), 3]);
+  const svg = window.RaschExplorerCharts.drawPersonHistogram(new El('div'), { bins, step: '0.25' });
+  console.log(JSON.stringify(svg.all()
+    .filter((e) => e.tag === 'text' && e.getAttribute('text-anchor') === 'middle')
+    .map((e) => [e.textContent, Number(e.getAttribute('x'))])));
+"""
+
+
+@pytest.mark.parametrize("lo, hi", [(-12, 17), (-17, 12), (-17, 17), (-3, 3), (-20, 20)])
+def test_histogram_axis_labels_do_not_touch(lo, hi):
+    labels = _node(AXIS_JS.replace("LO", str(lo)).replace("HI", str(hi)))
+    for (left, x1), (right, x2) in zip(labels, labels[1:]):
+        assert x2 - x1 > (len(left) + len(right)) / 2 * 12 * 0.6, (left, right)  # 12px mono, 0.6em a character
+    assert [labels[0][0], labels[-1][0]] == [f"{v * 0.25:.2f}".replace(".", ",") for v in (lo, hi)]
