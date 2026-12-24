@@ -467,3 +467,17 @@ def test_histogram_axis_labels_do_not_touch(lo, hi):
     for (left, x1), (right, x2) in zip(labels, labels[1:]):
         assert x2 - x1 > (len(left) + len(right)) / 2 * 12 * 0.6, (left, right)  # 12px mono, 0.6em a character
     assert [labels[0][0], labels[-1][0]] == [f"{v * 0.25:.2f}".replace(".", ",") for v in (lo, hi)]
+
+
+@pytest.mark.parametrize("password", ["tautan-panjang-1", "pendek"], ids=["link made", "password refused"])
+def test_tabs_and_reload_work_after_the_share_button(client: TestClient, full, password):
+    """That page stays at /analyses/N/share, and every tab, page link and reload asks for that address."""
+    analysis_id = _seed_done(_create_authenticated_user(client), "bagikan.csv", full)
+    page = client.post(f"/analyses/{analysis_id}/share", data={"password": password})
+    assert 'href="?view=butir' in page.text  # relative to the address in the bar
+
+    query = "fragment=butir&view=butir&q_item=B0"
+    tab = client.get(f"/analyses/{analysis_id}/share?{query}")
+    assert tab.status_code == 200
+    assert tab.text == client.get(f"/analyses/{analysis_id}/explore?{query}").text
+    assert client.get(f"/analyses/{analysis_id}/share").status_code == 200
