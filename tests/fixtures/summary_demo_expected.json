@@ -1,0 +1,475 @@
+{
+ "batas_data": [
+  "Sel kosong: 8 dari 9600 jawaban. Sel kosong tidak ikut dihitung, bukan dianggap salah."
+ ],
+ "judul": "contoh-ujian-sintetis-30-butir",
+ "ukuran": "30 butir, 320 peserta",
+ "sintetis": false,
+ "inti": "Dari 30 butir, 2 perlu ditinjau sebelum dipakai lagi: B23 dan B14. Reliabilitas pesertanya 0,82, cukup untuk membedakan kira-kira 3 tingkat kemampuan.",
+ "aturan": "Butir masuk daftar ini kalau pola jawabannya tidak teratur (infit 1,20 ke atas), kalau peserta kuat justru lebih sering salah, atau kalau peserta kuat tertarik ke pengecoh, tidak kalah dari kuncinya. Infit 1,00 berarti sesuai perkiraan. Infit B23 1,46: terlalu banyak peserta kuat yang salah dan peserta lemah yang benar.",
+ "tabel": [
+  {
+   "nama": "B23",
+   "benar": "38%",
+   "infit": "1,46",
+   "kor": "0,09",
+   "harap": "0,45",
+   "lihat": "Peserta kuat tertarik ke pengecoh B, tidak kalah dari kunci D. Opsi B dipilih 48% peserta.",
+   "cek": "Cek kuncinya, lalu cek apakah opsi B juga bisa dianggap benar."
+  },
+  {
+   "nama": "B14",
+   "benar": "31%",
+   "infit": "1,37",
+   "kor": "0,11",
+   "harap": "0,43",
+   "lihat": "Peserta kuat hampir sama seringnya salah dengan peserta lemah. Opsi B dipilih 46% peserta, lebih banyak daripada kuncinya.",
+   "cek": "Baca ulang kalimat soal dan opsi B. Cek juga apakah materinya sudah diajarkan."
+  }
+ ],
+ "catatan": [
+  [
+   "Tidak perlu diubah dulu",
+   "B03 (outfit 1,46). Outfit peka pada sedikit jawaban yang sangat tidak terduga, misalnya peserta kuat salah di butir mudah. Pola jawaban lainnya wajar."
+  ],
+  [
+   "Sangat mudah",
+   "B01. 90% peserta atau lebih menjawab benar, jadi butirnya kurang membantu membedakan peserta."
+  ]
+ ],
+ "pengecoh": {
+  "ada": true,
+  "panel": [
+   {
+    "nama": "B23",
+    "opsi": [
+     {
+      "kode": "A",
+      "kunci": false,
+      "porsi": 0.07210031347962383,
+      "teks": "7%",
+      "kor": "−0,29"
+     },
+     {
+      "kode": "B",
+      "kunci": false,
+      "porsi": 0.47648902821316613,
+      "teks": "48%",
+      "kor": "0,13"
+     },
+     {
+      "kode": "C",
+      "kunci": false,
+      "porsi": 0.06896551724137931,
+      "teks": "7%",
+      "kor": "−0,13"
+     },
+     {
+      "kode": "D",
+      "kunci": true,
+      "porsi": 0.3824451410658307,
+      "teks": "38%",
+      "kor": "0,09"
+     }
+    ]
+   },
+   {
+    "nama": "B14",
+    "opsi": [
+     {
+      "kode": "A",
+      "kunci": false,
+      "porsi": 0.128125,
+      "teks": "13%",
+      "kor": "−0,04"
+     },
+     {
+      "kode": "B",
+      "kunci": false,
+      "porsi": 0.45625,
+      "teks": "46%",
+      "kor": "−0,06"
+     },
+     {
+      "kode": "C",
+      "kunci": false,
+      "porsi": 0.103125,
+      "teks": "10%",
+      "kor": "−0,04"
+     },
+     {
+      "kode": "D",
+      "kunci": true,
+      "porsi": 0.3125,
+      "teks": "31%",
+      "kor": "0,11"
+     }
+    ]
+   }
+  ],
+  "lemah": "20 dari 90 pengecoh dipilih kurang dari 5% peserta: B01 (C, D), B02 (C, D), B03 (A, C), B06 (C), B10 (D), B11 (A, C), B18 (C, D), B20 (A, D), B22 (A, C), B25 (C), B28 (C), B30 (C, D). Semuanya di butir yang dijawab benar oleh 62% peserta atau lebih, jadi wajar kalau pengecohnya sepi. Ganti hanya kalau butirnya memang akan direvisi."
+ },
+ "peta": [
+  {
+   "u": "4,25",
+   "n": 1,
+   "porsi": 0.021739130434782608,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "4,00",
+   "n": 0,
+   "porsi": 0.0,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "3,75",
+   "n": 0,
+   "porsi": 0.0,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "3,50",
+   "n": 0,
+   "porsi": 0.0,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "3,25",
+   "n": 2,
+   "porsi": 0.043478260869565216,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "3,00",
+   "n": 0,
+   "porsi": 0.0,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "2,75",
+   "n": 3,
+   "porsi": 0.06521739130434782,
+   "butir": [
+    {
+     "nama": "B17",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "2,50",
+   "n": 5,
+   "porsi": 0.10869565217391304,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "2,25",
+   "n": 11,
+   "porsi": 0.2391304347826087,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "2,00",
+   "n": 16,
+   "porsi": 0.34782608695652173,
+   "butir": [
+    {
+     "nama": "B26",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "1,75",
+   "n": 10,
+   "porsi": 0.21739130434782608,
+   "butir": [
+    {
+     "nama": "B24",
+     "tinjau": false
+    },
+    {
+     "nama": "B27",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "1,50",
+   "n": 16,
+   "porsi": 0.34782608695652173,
+   "butir": [
+    {
+     "nama": "B07",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "1,25",
+   "n": 17,
+   "porsi": 0.3695652173913043,
+   "butir": [
+    {
+     "nama": "B09",
+     "tinjau": false
+    },
+    {
+     "nama": "B14",
+     "tinjau": true
+    },
+    {
+     "nama": "B19",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "1,00",
+   "n": 18,
+   "porsi": 0.391304347826087,
+   "butir": [
+    {
+     "nama": "B23",
+     "tinjau": true
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "0,75",
+   "n": 21,
+   "porsi": 0.45652173913043476,
+   "butir": [
+    {
+     "nama": "B12",
+     "tinjau": false
+    },
+    {
+     "nama": "B21",
+     "tinjau": false
+    },
+    {
+     "nama": "B29",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "0,50",
+   "n": 42,
+   "porsi": 0.9130434782608695,
+   "butir": [
+    {
+     "nama": "B04",
+     "tinjau": false
+    },
+    {
+     "nama": "B08",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "0,25",
+   "n": 20,
+   "porsi": 0.43478260869565216,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "0,00",
+   "n": 19,
+   "porsi": 0.41304347826086957,
+   "butir": [
+    {
+     "nama": "B16",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−0,25",
+   "n": 46,
+   "porsi": 1.0,
+   "butir": [
+    {
+     "nama": "B05",
+     "tinjau": false
+    },
+    {
+     "nama": "B10",
+     "tinjau": false
+    },
+    {
+     "nama": "B15",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−0,50",
+   "n": 11,
+   "porsi": 0.2391304347826087,
+   "butir": [
+    {
+     "nama": "B13",
+     "tinjau": false
+    },
+    {
+     "nama": "B25",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−0,75",
+   "n": 13,
+   "porsi": 0.2826086956521739,
+   "butir": [
+    {
+     "nama": "B20",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−1,00",
+   "n": 7,
+   "porsi": 0.15217391304347827,
+   "butir": [
+    {
+     "nama": "B28",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−1,25",
+   "n": 11,
+   "porsi": 0.2391304347826087,
+   "butir": [
+    {
+     "nama": "B02",
+     "tinjau": false
+    },
+    {
+     "nama": "B06",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−1,50",
+   "n": 9,
+   "porsi": 0.1956521739130435,
+   "butir": [
+    {
+     "nama": "B11",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−1,75",
+   "n": 10,
+   "porsi": 0.21739130434782608,
+   "butir": [
+    {
+     "nama": "B18",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−2,00",
+   "n": 4,
+   "porsi": 0.08695652173913043,
+   "butir": [
+    {
+     "nama": "B22",
+     "tinjau": false
+    },
+    {
+     "nama": "B30",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−2,25",
+   "n": 5,
+   "porsi": 0.10869565217391304,
+   "butir": [
+    {
+     "nama": "B03",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−2,50",
+   "n": 2,
+   "porsi": 0.043478260869565216,
+   "butir": [
+    {
+     "nama": "B01",
+     "tinjau": false
+    }
+   ],
+   "lebih": 0
+  },
+  {
+   "u": "−2,75",
+   "n": 0,
+   "porsi": 0.0,
+   "butir": [],
+   "lebih": 0
+  },
+  {
+   "u": "−3,00",
+   "n": 1,
+   "porsi": 0.021739130434782608,
+   "butir": [],
+   "lebih": 0
+  }
+ ],
+ "baca_peta": [
+  "Tingkat kesulitan tes ini pas untuk kelompok ini. Rata-rata kemampuan peserta 0,32 logit, rata-rata kesulitan butir 0. Artinya peserta rata-rata punya peluang 58% menjawab benar butir berkesulitan rata-rata.",
+  "Di luar butir yang perlu ditinjau, butir tersulit adalah B17 (2,64) dan yang termudah B01 (−2,41). Ada 6 peserta di atas yang tersulit dan 3 peserta di bawah yang termudah. Kemampuan mereka terukur kurang teliti."
+ ],
+ "andal": [
+  "Reliabilitas peserta 0,82: cukup untuk membedakan kira-kira 3 tingkat kemampuan. Nilainya antara 0 dan 1, makin tinggi makin andal. Laporan ini tidak mengelompokkan pesertanya.",
+  "Skor satu orang punya kesalahan ukur, rata-rata 0,47 logit. Dua peserta baru cukup yakin disebut berbeda kemampuan kalau selisihnya sekitar 6 jawaban benar atau lebih.",
+  "Reliabilitas butir 0,99. Butir mudah dan butir sulit terpisah jelas, tapi butir yang berdekatan bisa bertukar urutan."
+ ],
+ "hitungnya": "Model Rasch untuk jawaban benar atau salah, metode hitung JMLE, rata-rata kesulitan butir ditetapkan 0.",
+ "ambang": "Batas infit 1,20 mengikuti kisaran 0,8 sampai 1,2 untuk ujian pilihan ganda yang hasilnya penting bagi peserta",
+ "excel": "x-hasil.xlsx"
+}

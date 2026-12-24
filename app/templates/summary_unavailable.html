@@ -1,0 +1,15 @@
+<!-- RaschLab summary refusal | design-system: DESIGN.md | macrostructure: form-narrow -->
+{% extends "base.html" %}
+
+{% block title %}Ringkasan belum bisa dibuat - RaschLab{% endblock %}
+
+{% block content %}
+<section class="band band--narrow">
+  <div class="panel">
+    <h1 class="auth-title">Ringkasan belum bisa dibuat</h1>
+    <p class="auth-lead">{{ dataset.filename }}</p>
+    <div class="alert alert--warn" role="alert">{{ message }}</div>
+    <a class="btn btn--primary" href="/analyses/{{ analysis.id }}/explore">Kembali ke hasil analisis</a>
+  </div>
+</section>
+{% endblock %}
