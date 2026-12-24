@@ -301,9 +301,10 @@ def validate_control_directives(control: dict, n_items: int, container_codes: st
             )
 
     key = honoured.get("KEY1")
-    if key is not None and "CODES" not in honoured:
+    if key is not None and "CODES" not in honoured and set(key.upper()) & set(codes.upper()):
         # Without CODES the alphabet is only what the respondents used. A usual answer code that nobody
-        # chose is a hard item; any other letter is still a typing mistake.
+        # chose is a hard item; any other letter is still a typing mistake, and a key that shares
+        # nothing with the answers (ABC over 0/1 scores) belongs to another file.
         codes += "".join(sorted((set(key) & USUAL_CODES) - set(codes)))
     if key is not None:
         if len(key) != n_items:

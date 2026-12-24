@@ -551,6 +551,8 @@ names below are frozen; the budgets are hard requirements for any future feature
   `nama_peserta`, `nama_lengkap`, `nama_murid`, `no.`, and the `no_urut` / `no_absen` / `no._peserta` spellings.
   For PRN, `NAME1` (default 1) places the label, and `NI`, `ITEM1`, `NAME1`, `NAMLEN` must be integers >= 1.
   Caps: `MAX_ITEM_COLUMNS = 16384`, and the `XLSX_MAX_*` limits checked before openpyxl opens the file.
+  Only the first worksheet is opened. Formulas on it without a calculated result (openpyxl stores none, xlsxwriter
+  stores 0) are refused, not scored. `tests/fixtures/unggahan` holds one table as each program saves it.
 
 ### Scoring (`app/analysis.py`)
 
