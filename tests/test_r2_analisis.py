@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event, func, select
+from sqlalchemy import delete, event, func, select, update
 
 import app.analysis as analysis_module
 import app.db
@@ -384,3 +386,187 @@ def test_marking_from_a_stale_session_still_leaves_exactly_one_mark():
 
     assert _primary_at(first) is not None
     assert _primary_at(second) is None
+
+
+# --- second reader ----------------------------------------------------------------------------
+
+KEYED = b"id,q1,q2,q3\nP1,A,B,A\nP2,D,A,A\nP3,A,D,B\nP4,C,A,D\nP5,A,A,C\nP6,B,C,A\n"
+
+
+def _run_csv(client: TestClient, csv: bytes, con: bytes | None, **commit) -> list[tuple[str, str]]:
+    """Upload, commit and analyse; returns (TOTAL SCORE, TOTAL COUNT) per item."""
+    files = {"data": ("a.csv", csv, "text/csv")}
+    if con:
+        files["con"] = ("a.con", con, "text/plain")
+    upload = client.post("/datasets", files=files, follow_redirects=False)
+    dataset_id = int(re.search(r"/datasets/(\d+)", upload.headers["location"])[1])
+    assert client.post(f"/datasets/{dataset_id}/commit", data=commit, follow_redirects=False).status_code == 303
+    _analyze(client, dataset_id)
+    with SessionLocal() as db:
+        run = db.scalars(select(Analysis).order_by(Analysis.id.desc())).first()
+        assert (run.dataset_id, run.status, run.error) == (dataset_id, "done", None)
+        return [(row[1], row[2]) for row in load_tables(run)["item_table_15.1.csv"][2:]]
+
+
+@pytest.mark.parametrize("codes", [b"", b"CODES = ABCDE\n"], ids=["no CODES", "CODES"])
+def test_a_real_key_of_only_a_keeps_misscore(client, codes):
+    """Same data, key and MISSCORE; the only difference is where the key was written."""
+    _create_authenticated_user(client)
+    in_file = _run_csv(client, KEYED, b"&INST\nKEY1 = AAA\n" + codes + b"MISSCORE = D\n&END\n", key="AAA")
+    typed = _run_csv(client, KEYED, b"&INST\n" + codes + b"MISSCORE = D\n&END\n", key="AAA")
+    assert typed == in_file
+
+
+def test_without_a_key_misscore_is_ignored_even_when_codes_look_the_same(client):
+    _create_authenticated_user(client)
+    csv = b"id,q1,q2,q3\nP1,B,A,B\nP2,A,B,B\nP3,B,B,A\nP4,A,A,B\nP5,B,A,A\n"
+    classes = {"t0": "B", "m0": "correct", "t1": "A", "m1": "incorrect"}
+    plain = _run_csv(client, csv, None, **classes)
+    assert _run_csv(client, csv, b"&INST\nCODES = AB\nMISSCORE = A\n&END\n", **classes) == plain
+
+
+def test_refused_settings_name_the_files_to_choose_again(client):
+    _create_authenticated_user(client)
+    dataset_id = _upload_and_commit_sample(client)
+    _analyze(client, dataset_id, files={"anchors": ("lama.txt", b"1 0.5\n")})
+    page = _analyze(
+        client,
+        dataset_id,
+        data={"misfit": "9", "inherit_anchors": str(_newest().id)},
+        files={"anchors": ("baru.txt", b"1 2.5\n"), "pdfile": ("hapus.txt", b"3\n")},
+    )
+    assert page.status_code == 422
+    assert "Pilih ulang berkas yang tadi diunggah: hapus.txt, baru.txt." in page.text
+    assert not re.search(r'name="inherit_anchors"[^>]* checked', page.text)
+
+
+def test_delete_list_of_only_comments_is_refused(client):
+    _create_authenticated_user(client)
+    dataset_id = _upload_and_commit_sample(client)
+    resp = _analyze(client, dataset_id, files={"pdfile": ("hapus.txt", b"#3\n#7\n")})
+    assert resp.status_code == 422
+    assert "tidak memuat nomor" in resp.text
+
+
+def test_anchor_source_beyond_the_id_column_is_ignored(client):
+    """SQLite accepts the number; Postgres answered it with a server error."""
+    dataset_id = _create_dataset(_login(client, "besar@example.test"))
+    resp = _analyze(client, dataset_id, data={"misfit": "9", "inherit_anchors": "99999999999"})
+    assert resp.status_code == 422
+
+
+def test_result_pages_and_downloads_do_not_load_the_stored_files(client):
+    _create_authenticated_user(client)
+    dataset_id = _upload_and_commit_sample(client)
+    loads: list[str] = []
+
+    def record(conn, cursor, statement, *_):
+        if statement.lstrip().upper().startswith("SELECT"):
+            loads.extend(re.findall(r"datasets\.(raw_gzip|matrix_gzip)", statement))
+
+    engine = app.db.get_engine()
+    event.listen(engine, "before_cursor_execute", record)
+    _analyze(client, dataset_id)
+    run = _newest()
+    assert (run.status, loads) == ("done", ["matrix_gzip"])  # the run itself reads the matrix once
+    loads.clear()
+    for path in ("explore", "explore?view=partisipan", "export?table=butir"):
+        assert client.get(f"/analyses/{run.id}/{path}").status_code == 200
+    assert loads == []
+
+
+def test_notice_is_sent_again_after_an_instance_died_while_sending(monkeypatch):
+    now = 1_700_000_000
+    _expiring(now)
+
+    def killed(**_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auth, "send_email", killed)
+    with SessionLocal() as db, pytest.raises(KeyboardInterrupt):
+        retention_sweep(db, now=now)
+
+    sent = []
+    monkeypatch.setattr(auth, "send_email", lambda **kwargs: sent.append(kwargs["to"]))
+    for later, expected in ((60, 0), (6 * 3600, 1), (12 * 3600, 1)):
+        with SessionLocal() as db:
+            retention_sweep(db, now=now + later)
+        assert len(sent) == expected
+
+
+@pytest.mark.parametrize("discarded", [0, 1], ids=["the one being sent", "the next one"])
+def test_file_discarded_during_a_failed_notice_does_not_stop_the_sweep(monkeypatch, discarded):
+    now = 1_700_000_000
+    ids = []
+    for i in range(3):
+        user_id = _create_user(f"r{i}@example.test")
+        ids.append(_create_analysis(user_id, _create_dataset(user_id)))
+    with SessionLocal() as db:
+        db.execute(update(Analysis).values(expires_at=now + 5 * 86400))
+        db.commit()
+    tried = []
+
+    def send(**kwargs):
+        tried.append(kwargs["to"])
+        if len(tried) == 1:
+            with SessionLocal() as other:
+                other.execute(delete(Analysis).where(Analysis.id == ids[discarded]))
+                other.commit()
+            raise RuntimeError("resend 500")
+
+    monkeypatch.setattr(auth, "send_email", send)
+    with SessionLocal() as db:
+        retention_sweep(db, now=now)
+    assert tried[-1] == "r2@example.test"
+
+
+def _together(*jobs) -> None:
+    barrier, errors = threading.Barrier(len(jobs)), []
+
+    def run(job):
+        try:
+            job(barrier)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert errors == []
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="needs a server that runs two writers at once")
+def test_two_instances_at_once_on_postgres(monkeypatch):
+    now = 1_700_000_000
+    user_id = _create_user("banyak@example.test")
+    dataset_id = _create_dataset(user_id)
+    ids = [_create_analysis(user_id, dataset_id) for _ in range(12)]
+    with SessionLocal() as db:
+        db.execute(update(Analysis).values(expires_at=now + 5 * 86400))
+        db.commit()
+    sent = []
+    monkeypatch.setattr(auth, "send_email", lambda **kwargs: sent.append(kwargs["to"]))
+
+    def sweep(barrier):
+        with SessionLocal() as db:
+            barrier.wait(30)
+            retention_sweep(db, now=now)
+
+    _together(sweep, sweep)
+    assert len(sent) == len(ids)
+
+    def marker(target):
+        def job(barrier):
+            for _ in range(20):
+                with SessionLocal() as db:
+                    row = db.get(Analysis, target)
+                    barrier.wait(30)
+                    mark_analysis(db, row, True)
+
+        return job
+
+    _together(marker(ids[0]), marker(ids[-1]))
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(Analysis.id)).where(Analysis.primary_at.isnot(None))) == 1

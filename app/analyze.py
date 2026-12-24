@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session
 
 from app.analysis import (
     MISFIT_THRESHOLD_DEFAULT,
@@ -44,7 +44,7 @@ from app.analysis import (
 from app.auth import _current_user, _gate_closed, templates
 from app.db import SessionLocal, get_session
 from app.ingest import _build_dataset_context
-from app.models import Analysis, Dataset
+from app.models import WITHOUT_BLOBS, Analysis, Dataset
 from app.ratelimit import check_limit, client_ip
 from app.security import now_epoch
 from app.ui import wib_label
@@ -56,9 +56,6 @@ templates.env.filters["id_num"] = id_num
 
 STATUS_KEYS = ("kept", "deleted", "lacking", "extreme_min", "extreme_max")
 BAND_X0, BAND_X1 = 10.0, 550.0
-
-# The upload and the matrix run to megabytes; both load on first access where they are needed.
-WITHOUT_BLOBS = (defer(Dataset.raw_gzip), defer(Dataset.matrix_gzip))
 
 
 def _clean_audit(person_rows: list[list[str]], rekap: dict[str, str]) -> dict[str, Any] | None:
@@ -198,6 +195,8 @@ def _inherited_anchors(db: Session, dataset: Dataset, raw_id: str | None) -> dic
     try:
         earlier_id = int(str(raw_id).strip())
     except (TypeError, ValueError):
+        return None
+    if not 0 < earlier_id < 2**31:  # outside the id column, which Postgres answers with an error
         return None
     earlier = db.scalar(
         select(Analysis).where(Analysis.id == earlier_id, Analysis.dataset_id == dataset.id)
@@ -475,7 +474,14 @@ def post_dataset_analyze(
     if dataset.status != "ready":
         return RedirectResponse(f"/datasets/{dataset.id}", status_code=303)
 
+    chosen_files = [
+        name for upload in (pdfile, idfile, anchors) if upload is not None and (name := (upload.filename or "").strip())
+    ]
+
     def settings_error(message: str) -> HTMLResponse:
+        if chosen_files:
+            # A browser never refills a file field, so say it instead of running without the file.
+            message += f" Pilih ulang berkas yang tadi diunggah: {', '.join(chosen_files)}."
         context = _build_dataset_context(request, user, dataset)
         shown = dict(PARAMS_DEFAULT)
         if (mode or "").strip() in MODE_CHOICES:
@@ -508,7 +514,8 @@ def post_dataset_analyze(
                     "pd_pick": [str(x) for x in (pd_pick or [])],
                     "id_pick": [str(x) for x in (id_pick or [])],
                     "anchor_values": anchor_map,
-                    "inherit_anchors": bool(inherit_anchors),
+                    "inherit_anchors": bool(inherit_anchors)
+                    and not (anchors is not None and (anchors.filename or "").strip()),
                 },
                 "error": message,
                 "defaults": {
@@ -539,7 +546,10 @@ def post_dataset_analyze(
             continue
         try:
             delete_lists[key] = parse_delete_list(filename, upload.file.read())
-            delete_list_numbers(delete_lists[key]["text"], max_rows)
+            if not delete_list_numbers(delete_lists[key]["text"], max_rows):
+                raise AnalysisError(
+                    f"Berkas daftar hapus {filename} tidak memuat nomor. Baris yang diawali # dibaca sebagai komentar."
+                )
         except AnalysisError as exc:
             return settings_error(str(exc))
 

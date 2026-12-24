@@ -24,7 +24,7 @@ from html import escape
 from typing import Any
 
 import numpy as np
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
 from app import auth
@@ -46,6 +46,7 @@ logger = logging.getLogger("app.analysis")
 ENGINE_REF = "3b40711"
 RETENTION_DAYS = 180
 NOTICE_DAYS = 14
+NOTICE_CLAIM_S = 3600
 STALE_RUN_S = 900
 RENDER_PAGE = 500
 
@@ -697,8 +698,7 @@ def write_inputs(
         control
         and dataset.kind == "delimited"
         and not control.get("KEY1")
-        and key == "A" * dataset.n_items
-        and codes != str(control.get("CODES") or "").strip()
+        and not json.loads(dataset.mapping_json or "{}").get("key")
     ):
         # Without a key the matrix is stored re-lettered (A correct, B-E incorrect), so directives
         # naming the uploaded characters no longer describe it. A numeric MISSCORE still does.
@@ -860,6 +860,8 @@ def run_for_dataset(
 
         start_perf = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="raschlab_") as td:
+            # The commits above expired the row; reload the small columns only, not the two blobs.
+            db.refresh(dataset, ["kind", "n_items", "item_labels_json", "mapping_json", "summary_json"])
             con_path, prn_path = write_inputs(td, dataset, matrix_gzip)
             del matrix_gzip
 
@@ -1155,11 +1157,18 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
         db.commit()
 
     notice_threshold = now + NOTICE_DAYS * 86400
+    # A negative notice_sent_at is a claim made at that moment. One left behind by an instance that
+    # died while sending is open again after NOTICE_CLAIM_S; no lock is held while the email goes out.
+    unsent = or_(
+        Analysis.notice_sent_at.is_(None),
+        and_(Analysis.notice_sent_at < 0, Analysis.notice_sent_at > NOTICE_CLAIM_S - now),
+    )
+    # Plain rows, not objects: one discarded by its owner meanwhile must not stop the others.
     candidates = list(
-        db.scalars(
-            select(Analysis).where(
+        db.execute(
+            select(Analysis.id, Analysis.user_id, Analysis.dataset_id, Analysis.expires_at).where(
                 Analysis.status == "done",
-                Analysis.notice_sent_at.is_(None),
+                unsent,
                 Analysis.expires_at > now,
                 Analysis.expires_at <= notice_threshold,
                 *([Analysis.id != demo_id] if demo_id is not None else []),
@@ -1168,15 +1177,15 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
     )
 
     notified_count = 0
-    for analysis in candidates:
-        user = db.scalar(select(User).where(User.id == analysis.user_id))
+    for analysis_id, user_id, dataset_id, expires_at in candidates:
+        user = db.scalar(select(User).where(User.id == user_id))
         if user is None or not user.email:
             continue
         filename = (
-            db.scalar(select(Dataset.filename).where(Dataset.id == analysis.dataset_id))
+            db.scalar(select(Dataset.filename).where(Dataset.id == dataset_id))
             or "berkas pengukuran"
         )
-        days_left = max(1, (analysis.expires_at - now) // 86400)
+        days_left = max(1, (expires_at - now) // 86400)
 
         subject = "Pemberitahuan Masa Simpan Hasil Analisis RaschLab"
         html = (
@@ -1196,8 +1205,9 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
         # Claim before sending: every instance sweeps, and only one of them may win this row.
         claimed = db.execute(
             update(Analysis)
-            .where(Analysis.id == analysis.id, Analysis.notice_sent_at.is_(None))
-            .values(notice_sent_at=now)
+            .where(Analysis.id == analysis_id, unsent)
+            .values(notice_sent_at=-now)
+            .execution_options(synchronize_session=False)
         ).rowcount
         db.commit()
         if not claimed:
@@ -1205,11 +1215,19 @@ def retention_sweep(db: Session, now: int | None = None) -> dict[str, int]:
         try:
             auth.send_email(to=user.email, subject=subject, html=html, text=text)
             notified_count += 1
+            sent_at = now
         except Exception:
-            analysis.notice_sent_at = None
-            db.commit()
+            sent_at = None
             logger.exception(
-                "Gagal mengirim surel pemberitahuan retensi analisis %s", analysis.id
+                "Gagal mengirim surel pemberitahuan retensi analisis %s", analysis_id
             )
+        # By id: the user may have discarded the file while the email was on its way.
+        db.execute(
+            update(Analysis)
+            .where(Analysis.id == analysis_id)
+            .values(notice_sent_at=sent_at)
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
 
     return {"deleted": deleted_count, "notified": notified_count}
