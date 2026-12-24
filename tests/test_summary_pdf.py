@@ -338,3 +338,16 @@ def test_worst_case_still_fits_two_pages(client):
 ])
 def test_summary_filename(name, expected):
     assert summary_filename(name, 7) == expected
+
+
+def test_summary_does_not_fetch_the_dataset_blobs(client: TestClient):
+    """The PDF needs only the file name and the key, not the upload and the matrix (up to 20 MB)."""
+    from tests.test_r2_analisis import _statements
+
+    _create_authenticated_user(client)
+    analysis_id = _demo(client)
+
+    def visit():
+        assert client.get(f"/analyses/{analysis_id}/ringkasan.pdf").status_code == 200
+
+    assert [s for s in _statements(visit) if "raw_gzip" in s or "matrix_gzip" in s] == []

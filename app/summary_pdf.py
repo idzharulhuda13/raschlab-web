@@ -23,7 +23,7 @@ from app.analysis import MISFIT_THRESHOLD_DEFAULT, load_tables
 from app.auth import _current_user, _gate_closed, templates
 from app.db import get_session
 from app.explore import ANALYSIS_NOT_FOUND_MSG, DATASET_NOT_FOUND_MSG, PAGE_NOT_FOUND_MSG
-from app.models import Analysis, Dataset
+from app.models import WITHOUT_BLOBS, Analysis, Dataset
 from app.ratelimit import check_limit, client_ip
 
 logger = logging.getLogger(__name__)
@@ -498,7 +498,7 @@ def download_summary(id: int, request: Request, db: Session = Depends(get_sessio
     analysis = db.scalar(select(Analysis).where(Analysis.id == id))
     if analysis is None or analysis.user_id != user.id:
         raise HTTPException(status_code=404, detail=ANALYSIS_NOT_FOUND_MSG)
-    dataset = db.scalar(select(Dataset).where(Dataset.id == analysis.dataset_id))
+    dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id))
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail=DATASET_NOT_FOUND_MSG)
     if analysis.status != "done":
