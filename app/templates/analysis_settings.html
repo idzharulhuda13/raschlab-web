@@ -9,6 +9,7 @@
 {% endblock %}
 
 {% block content %}
+<section class="band">
 <a href="/datasets/{{ dataset.id }}" class="back-link">Kembali ke berkas</a>
 
 <h1 class="detail-title">Pengaturan Analisis</h1>
@@ -19,7 +20,6 @@
 </div>
 {% endif %}
 
-<section class="band">
   <p class="lead">Nilai bawaan sudah terisi. Ubah hanya bila perlu, misalnya menurunkan ambang misfit untuk pemeriksaan yang lebih teliti.</p>
 
   <form action="/datasets/{{ dataset.id }}/analyze" method="post" enctype="multipart/form-data" class="upload-form" data-loading="Memproses analisis…">

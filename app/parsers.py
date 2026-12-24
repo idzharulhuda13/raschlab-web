@@ -10,11 +10,13 @@ between preview, commit, and verification tests.
 import csv
 import io
 import re
+import warnings
 import zipfile
 from xml.parsers import expat
 from typing import Any, Iterable, NamedTuple
 from openpyxl.reader.excel import ExcelReader
 from openpyxl.styles.stylesheet import apply_stylesheet
+from openpyxl.worksheet import _reader as openpyxl_reader
 from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from raschlab.control import NUMERIC_DIRECTIVES
@@ -164,12 +166,17 @@ XLSX_MAX_ROWS: int = 1_048_576
 XLSX_MAX_STRETCH: int = 3 * 1024 * 1024
 XLSX_MAX_UNPACKED: int = 256 * 1024 * 1024
 XLSX_MAX_RECORDS: int = XLSX_MAX_ROWS
-# Two things outlive a finished row: its attributes, unless it has only r, spans and those of other
-# namespaces, and every distinct element or attribute name. The first is bytes of memory, about 350,000 rows
-# with every attribute LibreOffice writes; the largest number of names seen in a real part is 88.
+# Three things outlive a finished row: its attributes, unless it has only r, spans and those of other
+# namespaces, every distinct element or attribute name, and every distinct namespace prefix. The first is
+# bytes of memory, about 350,000 rows with every attribute LibreOffice writes; the largest number of names
+# seen in a real part is 88.
 XLSX_MAX_ROW_ATTRIBUTES: int = 256 * 1024 * 1024
 XLSX_MAX_NAMES: int = 10_000
 XLSX_MAX_NAMES_LENGTH: int = 1_000_000
+XLSX_MAX_PREFIXES: int = 100
+# Of a prefix or a namespace address. Each name carries a copy of its address, so a long one costs memory
+# before the names are added up; real addresses stay under 100 characters.
+XLSX_MAX_NAMESPACE_LENGTH: int = 300
 # openpyxl pads each row to its rightmost cell: one stray cell in column XFD costs 16,384 cells.
 XLSX_MAX_PADDED_CELLS: int = 20_000_000
 XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -179,6 +186,13 @@ XLSX_RECORDS: dict[str, tuple[str, int]] = {
     f"{XLSX_NS}}}sst": (f"{XLSX_NS}}}si", 2),
 }
 XLSX_CELL, XLSX_FORMULA, XLSX_VALUE, XLSX_CALC = (f"{XLSX_NS}}}{tag}" for tag in ("c", "f", "v", "calcPr"))
+# openpyxl acts on each of these at any depth and keeps something of most, so none may stand inside a record,
+# which is counted as freed. Taken from its reader: what a cell holds is the exception, not the rule.
+XLSX_NOT_IN_RECORD: set[str] = {
+    tag[1:] for name, tag in vars(openpyxl_reader).items() if name.endswith("_TAG")
+} - {XLSX_CELL, XLSX_FORMULA, XLSX_VALUE, f"{XLSX_NS}}}extLst"} | {f"{XLSX_NS}}}si"}
+# openpyxl warns about every cell with an impossible date, and Python remembers each distinct warning for good.
+warnings.filterwarnings("ignore", module=r"openpyxl\.")
 # Parts openpyxl does not need for the cells, and which may be legitimately large. They are not measured,
 # so the reader is not allowed to see them either: a sheet stored under one of these names does not open.
 XLSX_UNREAD_PARTS: tuple[str, ...] = (
@@ -191,6 +205,7 @@ XLSX_UNREAD_PARTS: tuple[str, ...] = (
     "xl/comments",
     "xl/threadedComments/",
     "xl/calcChain.xml",
+    "customXml/",
 )
 
 
@@ -491,7 +506,7 @@ class _XlsxGauge:
 
     def __init__(self) -> None:
         self.depth = self.records = self.fed = self.freed = self.opened_at = self.row_attributes = 0
-        self.is_empty = False
+        self.is_empty = self.in_record = False
         self.chunk = b""
         self.root = ""
         self.record: tuple[str, int] | None = None
@@ -502,17 +517,34 @@ class _XlsxGauge:
         self.parser = expat.ParserCreate(namespace_separator="}")
         self.parser.StartElementHandler = self._start
         self.parser.EndElementHandler = self._end
+        self.prefixes: set[str | None] = set()
+        self.parser.StartNamespaceDeclHandler = self._namespace
         self.parser.StartDoctypeDeclHandler = self._refuse  # no writer emits one, and entities expand
 
     def _refuse(self, *_: Any) -> None:
         raise _StorageError(XLSX_TOO_BIG_MSG)
+
+    def _namespace(self, prefix: str | None, address: str | None) -> None:
+        self.prefixes.add(prefix)
+        longest = max(len(prefix or ""), len(address or ""))
+        if len(self.prefixes) > XLSX_MAX_PREFIXES or longest > XLSX_MAX_NAMESPACE_LENGTH:
+            self._refuse()
+
+    def _check_row_number(self, number: str) -> None:
+        # Kept as an integer written out: "-1e308" costs 309 digits per row.
+        try:
+            if abs(float(number)) > XLSX_MAX_ROWS:
+                self._refuse()
+        except ValueError:
+            pass  # openpyxl stops at it too
 
     def _start(self, name: str, attributes: dict[str, str]) -> None:
         if not self.depth:
             self.root, self.record = name, XLSX_RECORDS.get(name)
         self.depth += 1
         if (name, self.depth) == self.record:
-            self.opened_at, self.is_empty = self.parser.CurrentByteIndex, True
+            self.opened_at, self.is_empty, self.in_record = self.parser.CurrentByteIndex, True, True
+            self._check_row_number(attributes.get("r", "1"))
             if any(key not in ("r", "spans") and "}" not in key for key in attributes):
                 # The dictionary and its place among the rows, then each text (one emoji widens all of it).
                 self.row_attributes += 290 + sum(
@@ -522,6 +554,8 @@ class _XlsxGauge:
                     self._refuse()
             return
         self.is_empty = False
+        if self.in_record and name in XLSX_NOT_IN_RECORD:
+            self._refuse()
         if name == XLSX_CELL:
             self.cell_type = attributes.get("t")
         elif name == XLSX_FORMULA:
@@ -545,6 +579,7 @@ class _XlsxGauge:
             self.result = None
         if (name, self.depth) == self.record:
             self.records += 1
+            self.in_record = False
             # The parser points after <row/> but before </row>. When an empty record could be either, count
             # it as the first: that frees a few bytes too little, never too much.
             closed_at = self.parser.CurrentByteIndex
@@ -564,8 +599,8 @@ class _XlsxGauge:
         self.chunk = chunk
         self.fed += len(chunk)
         self.parser.Parse(chunk)
-        names = self.parser.intern
-        if len(names) > XLSX_MAX_NAMES or sum(map(len, names)) > XLSX_MAX_NAMES_LENGTH:
+        names = self.parser.intern  # with a namespace handler, None is among them
+        if len(names) > XLSX_MAX_NAMES or sum(len(name or "") for name in names) > XLSX_MAX_NAMES_LENGTH:
             self._refuse()
         # Not the parser's own position: it holds back an unfinished token and stays behind.
         self._check(self.fed)

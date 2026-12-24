@@ -2,6 +2,8 @@
 
 import html
 import re
+import subprocess
+import sys
 import zipfile
 from datetime import date
 from io import BytesIO
@@ -283,6 +285,88 @@ def test_names_the_parser_remembers_add_up(count, length):
         parse_xlsx(_xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", rows + b"</sheetData>")))
 
 
+def _in_a_row(inside: bytes, sheet_attributes: bytes = b"") -> bytes:
+    return _xlsx(
+        SMALL,
+        lambda xml: xml.replace(b"</sheetData>", b"<row><c>" + inside + b"</c></row></sheetData>")
+        .replace(b"<worksheet ", b"<worksheet " + sheet_attributes, 1),
+    )
+
+
+# Every element openpyxl's sheet reader acts on, except those of a cell (c, f, v) and extLst.
+SHEET_ELEMENTS = (
+    "row col conditionalFormatting mergeCells hyperlinks dataValidations rowBreaks colBreaks customSheetViews "
+    "sheetViews scenarios autoFilter tableParts sheetPr sheetFormatPr sheetProtection printOptions pageMargins "
+    "pageSetup headerFooter legacyDrawing sheetData dimension"
+).split()
+
+
+@pytest.mark.parametrize("name", SHEET_ELEMENTS)
+def test_elements_openpyxl_keeps_do_not_belong_inside_a_row(name):
+    """It keeps them from any depth: 32 KB of rows within a row held 369 MB, 9 KB of rowBreaks 231 MB."""
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_in_a_row(b"<%s/>" % name.encode()))
+
+
+def test_a_row_directly_inside_a_row_is_refused():
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", b"<row><row/></row></sheetData>")))
+
+
+def test_a_text_inside_a_text_is_refused():
+    """openpyxl stores each one, the count of records saw only the outer: 3 million passed in 136 KB."""
+    strings = b'<sst xmlns="%s"><si><si><t>ab</t></si></si></sst>' % parsers.XLSX_NS.encode()
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_with_part(_xlsx(SMALL), "xl/sharedStrings.xml", strings))
+
+
+def test_the_same_elements_where_they_belong_are_accepted():
+    """Print settings kept per view hold page breaks as deep as a cell; Excel 2010 formats sit in extLst."""
+    views = b'<customSheetViews><customSheetView guid="{0}"><rowBreaks><brk id="1"/></rowBreaks></customSheetView></customSheetViews>'
+    newer = (
+        b'<extLst><ext uri="{0}"><x14:conditionalFormattings xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+        b"<x14:conditionalFormatting/></x14:conditionalFormattings></ext></extLst>"
+    )
+    last = b'<row r="1048576" ht="15"/>'
+    raw = _xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", last.replace(b"/>", b">" + newer + b"</row></sheetData>") + views + newer))
+    assert parsers._measure_xlsx(raw)[1] == set()  # reading on to the last row takes a second
+
+
+def test_a_long_namespace_address_is_refused_before_it_is_copied():
+    """Every name carries a copy: 7 KB with 1,000 names under a 400 KB address took 421 MB to refuse."""
+    names = b"".join(b"<p:a%d/>" % i for i in range(20))
+    assert parse_xlsx(_in_a_row(names, b'xmlns:p="%s" ' % (b"u" * 300))).rows == [["1"]]
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_in_a_row(names, b'xmlns:p="%s" ' % (b"u" * 301)))
+
+
+@pytest.mark.parametrize("prefixes", [[b"p%d" % i for i in range(101)], [b"p" * 301]], ids=["many", "long"])
+def test_namespace_prefixes_the_parser_remembers_are_limited(prefixes):
+    """They are not among its names: 3 million of them passed and took 359 MB."""
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_in_a_row(b"".join(b'<a xmlns:%s="u"/>' % prefix for prefix in prefixes)))
+
+
+@pytest.mark.parametrize("number", [b"-" + b"9" * 4_000, b"-1.0000001e308", b"-1048577"], ids=["digits", "exponent", "just past"])
+def test_a_row_number_no_sheet_has_is_refused(number):
+    """openpyxl keeps it as an integer written out: 14 characters became 309 digits per row."""
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", b'<row r="%s"/></sheetData>' % number)))
+
+
+def test_warnings_about_cells_do_not_stay_in_the_process():
+    """Python remembers each distinct warning for good: 100,000 impossible dates (254 KB) left 32 MB behind."""
+    raw = _xlsx([["id", "I1"], ["P1", date(2026, 1, 2)]], lambda xml: re.sub(rb"<v>46\d+</v>", b"<v>99999999</v>", xml))
+    # In a process of its own: pytest discards the filters set while it imports the application.
+    code = (
+        "import sys; from app.parsers import parse_xlsx; from openpyxl.worksheet import _reader;"
+        "print(parse_xlsx(sys.stdin.buffer.read()).rows, '99999999' in str(vars(_reader).get('__warningregistry__')))"
+    )
+    root = Path(__file__).parents[1]
+    done = subprocess.run([sys.executable, "-c", code], input=raw, capture_output=True, cwd=root, check=True)
+    assert done.stdout.decode().strip() == "[['#VALUE!']] False"
+
+
 def test_too_many_records_are_refused(monkeypatch):
     monkeypatch.setattr(parsers, "XLSX_MAX_RECORDS", 100)
     with pytest.raises(StorageError, match="terlalu besar"):
@@ -312,7 +396,7 @@ def test_broken_link_to_another_sheet_does_not_matter():
     "name",
     [
         "xl/charts/chart1.xml", "xl/externalLinks/externalLink1.xml", "xl/embeddings/oleObject1.bin",
-        "xl/pivotCache/pivotCacheRecords1.xml", "xl/threadedComments/threadedComment1.xml",
+        "xl/pivotCache/pivotCacheRecords1.xml", "xl/threadedComments/threadedComment1.xml", "customXml/item1.xml",
     ],
 )
 def test_large_part_beside_the_table_is_accepted(monkeypatch, name):
