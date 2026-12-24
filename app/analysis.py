@@ -271,6 +271,9 @@ class AnalysisError(Exception):
     """User-facing analysis exception with Indonesian error copy."""
 
 
+USUAL_CODES = frozenset("ABCDEabcde12345")
+
+
 def validate_control_directives(control: dict, n_items: int, container_codes: str) -> dict:
     """Narrow and check the honoured .CON directives, raising AnalysisError on a value the engine cannot use.
 
@@ -299,9 +302,9 @@ def validate_control_directives(control: dict, n_items: int, container_codes: st
 
     key = honoured.get("KEY1")
     if key is not None and "CODES" not in honoured:
-        # Without CODES the alphabet is only what the respondents used, and a right answer nobody
-        # chose is a hard item, not a wrong key.
-        codes += "".join(sorted(set(key) - set(codes)))
+        # Without CODES the alphabet is only what the respondents used. A usual answer code that nobody
+        # chose is a hard item; any other letter is still a typing mistake.
+        codes += "".join(sorted((set(key) & USUAL_CODES) - set(codes)))
     if key is not None:
         if len(key) != n_items:
             raise AnalysisError(

@@ -13,7 +13,7 @@ import re
 import zipfile
 from xml.parsers import expat
 from typing import Any, Iterable, NamedTuple
-import openpyxl
+from openpyxl.reader.excel import ExcelReader
 
 from raschlab.control import NUMERIC_DIRECTIVES
 from app.storage import (
@@ -167,11 +167,20 @@ XLSX_MAX_PADDED_CELLS: int = 20_000_000
 XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 # The one element openpyxl frees while reading, per root element, and how deep it sits.
 XLSX_RECORDS: dict[str, tuple[str, int]] = {
-    f"{XLSX_NS} worksheet": (f"{XLSX_NS} row", 3),
-    f"{XLSX_NS} sst": (f"{XLSX_NS} si", 2),
+    f"{XLSX_NS}}}worksheet": (f"{XLSX_NS}}}row", 3),
+    f"{XLSX_NS}}}sst": (f"{XLSX_NS}}}si", 2),
 }
-# Parts openpyxl never opens in read-only mode; a logo or a pivot cache may be legitimately large.
-XLSX_UNREAD_PARTS: tuple[str, ...] = ("xl/media/", "xl/embeddings/", "xl/pivotCache/", "xl/calcChain.xml")
+# Parts openpyxl does not need for the cells, and which may be legitimately large. They are not measured,
+# so the reader is not allowed to see them either: a sheet stored under one of these names does not open.
+XLSX_UNREAD_PARTS: tuple[str, ...] = (
+    "xl/media/",
+    "xl/embeddings/",
+    "xl/pivotCache/",
+    "xl/drawings/",
+    "xl/comments",
+    "xl/threadedComments/",
+    "xl/calcChain.xml",
+)
 
 
 def _cells_over_limit(total_cells: int) -> str:
@@ -373,6 +382,8 @@ def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedData
             continue
 
         cells = cells[margin:]
+        if not any(cells):
+            continue  # a note in the margin
         if any(cells[len(header) :]):
             raise _StorageError(WIDE_ROW_MSG.format(row=line_no))
 
@@ -420,13 +431,22 @@ def parse_delimited(raw: bytes) -> ParsedDataset:
 
     # An unclosed quote swallows everything to the end of the file, this last line included.
     end_mark = ["\x00"]
-    reader = csv.reader((line + "\n" for line in lines + end_mark), delimiter=_sniff_delimiter(non_empty[:10]))
+    delimiter = _sniff_delimiter(non_empty[:10])
+    reader = csv.reader((line + "\n" for line in lines + end_mark), delimiter=delimiter)
 
     def cell_rows() -> Iterable[list[str]]:
-        for row in reader:
-            if row == end_mark:
-                return
-            yield [c.strip() for c in row]
+        separators = 0
+        try:
+            for row in reader:
+                if row == end_mark:
+                    return
+                separators = separators or len(row) - 1
+                # Two unclosed quotes close each other: the cell between them holds whole rows.
+                if separators and any("\n" in c and c.count(delimiter) >= separators for c in row):
+                    break
+                yield [c.strip() for c in row]
+        except csv.Error:
+            pass  # one cell longer than the csv module allows, which only an open quote produces
         raise _StorageError(OPEN_QUOTE_MSG)
 
     return _build_table(cell_rows(), n_lines=len(non_empty))
@@ -439,10 +459,11 @@ class _XlsxGauge:
     look like the end of a record while the real row keeps growing.
     """
 
-    def __init__(self, unread: bool) -> None:
-        self.unread, self.depth, self.records, self.freed_at = unread, 0, 0, 0
+    def __init__(self) -> None:
+        self.depth = self.records = self.fed = self.freed_at = 0
         self.record: tuple[str, int] | None = None
-        self.parser = expat.ParserCreate(namespace_separator=" ")
+        # The separator ElementTree uses: with another one, a crafted namespace fails here but not there.
+        self.parser = expat.ParserCreate(namespace_separator="}")
         self.parser.StartElementHandler = self._start
         self.parser.EndElementHandler = self._end
         self.parser.StartDoctypeDeclHandler = self._refuse  # no writer emits one, and entities expand
@@ -453,24 +474,24 @@ class _XlsxGauge:
     def _start(self, name: str, _: Any) -> None:
         if not self.depth:
             self.record = XLSX_RECORDS.get(name)
-            if self.record and self.unread:
-                self._refuse()
         self.depth += 1
 
     def _end(self, name: str) -> None:
         if (name, self.depth) == self.record:
             self.records += 1
-            self._check()
+            self._check(self.parser.CurrentByteIndex)
             self.freed_at = self.parser.CurrentByteIndex
         self.depth -= 1
 
-    def _check(self) -> None:
-        if not self.unread and self.parser.CurrentByteIndex - self.freed_at > XLSX_MAX_STRETCH:
+    def _check(self, position: int) -> None:
+        if position - self.freed_at > XLSX_MAX_STRETCH:
             self._refuse()
 
     def feed(self, chunk: bytes) -> None:
+        self.fed += len(chunk)
         self.parser.Parse(chunk)
-        self._check()
+        # Not the parser's own position: it holds back an unfinished token and stays behind.
+        self._check(self.fed)
 
 
 def _reject_xlsx_bomb(raw: bytes) -> None:
@@ -478,7 +499,9 @@ def _reject_xlsx_bomb(raw: bytes) -> None:
     unpacked = records = 0
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         for info in archive.infolist():
-            gauge = _XlsxGauge(info.filename.startswith(XLSX_UNREAD_PARTS))
+            if info.filename.startswith(XLSX_UNREAD_PARTS):
+                continue
+            gauge = _XlsxGauge()
             is_xml = True
             with archive.open(info) as part:
                 while chunk := part.read(1024 * 1024):
@@ -523,7 +546,11 @@ def parse_xlsx(raw: bytes) -> ParsedDataset:
 
     try:
         _reject_xlsx_bomb(raw)
-        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        reader = ExcelReader(io.BytesIO(raw), read_only=True, data_only=True)
+        for name in [n for n in reader.archive.NameToInfo if n.startswith(XLSX_UNREAD_PARTS)]:
+            del reader.archive.NameToInfo[name]
+        reader.read()
+        wb = reader.wb
         try:
             if not wb.sheetnames:
                 return ParsedDataset(person_labels=[], item_labels=[], rows=[])

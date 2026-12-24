@@ -631,7 +631,7 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                     if ctrl.get("KEY1"):
                         ctrl["KEY1"] = stored["key"]
                     misscore = str(ctrl.get("MISSCORE") or "")
-                    if misscore and set(misscore.upper()) <= set(stored["codes"]):
+                    if misscore and set(misscore.upper()) <= set(stored["codes"] + stored["key"]):
                         ctrl["MISSCORE"] = misscore.upper()
                 summary["control"] = ctrl
         except (AnalysisError, StorageError, ValueError) as exc:

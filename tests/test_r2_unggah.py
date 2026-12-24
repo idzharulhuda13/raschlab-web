@@ -443,22 +443,24 @@ def test_typed_key_scores_every_letter_without_touching_the_table(client: TestCl
     "con, data, key_line",
     [
         (b"KEY1=ab\nMISSCORE=d", b"id,I1,I2\nP1,a,b\nP2,A,b\nP3,d,a\nP4,b,b\n", "KEY1 = AB\n"),
+        (b"KEY1=abc\nMISSCORE=c", b"id,I1,I2,I3\nP1,a,b,A\nP2,A,a,b\nP3,b,b,a\n", "KEY1 = ABC\n"),
         (b"KEY1=AB", b"id,I1,I2\nP1,A,C\nP2,C,A\nP3,A,A\n", "KEY1 = AB\n"),
     ],
-    ids=["mixed letter case", "right answer nobody chose"],
+    ids=["mixed letter case", "MISSCORE only in the key", "right answer nobody chose"],
 )
 def test_key_from_a_control_file_without_codes_can_be_analysed(client: TestClient, tmp_path, con, data, key_line):
     from app.analysis import write_inputs
 
     _create_authenticated_user(client)
-    dataset_id = _upload_ok(client, "d.csv", data, b"&INST\nNI=2\n" + con + b"\n&END\n")
+    dataset_id = _upload_ok(client, "d.csv", data, b"&INST\nNI=%d\n" % data.split(b"\n")[0].count(b",") + con + b"\n&END\n")
     assert _commit(client, dataset_id, **_page_form(client, dataset_id)).status_code == 303
     row = _dataset(dataset_id)
     con_path, _ = write_inputs(tmp_path, row, row.matrix_gzip)
     with open(con_path, encoding="utf-8") as f:
         written = f.read()
     assert key_line in written
-    assert ("MISSCORE = D\n" in written) == (b"MISSCORE" in con)
+    misscore = con.partition(b"MISSCORE=")[2].decode().upper()
+    assert (f"MISSCORE = {misscore}\n" in written) == bool(misscore)
     client.post(f"/datasets/{dataset_id}/analyze", follow_redirects=False)
     with SessionLocal() as db:
         run = db.query(Analysis).one()
@@ -514,6 +516,24 @@ def test_unclosed_quote_is_refused_instead_of_swallowing_respondents():
         parse_delimited(b'id,I1,I2\nP1,A,B\n"P2,A,C\nP3,B,A\nP4,B,A\n')
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'id,I1,I2\n"Budi,1,0\nAni,1,1\nCici,0,1\n"Sari,1,0\nTono,0,0\n',
+        b'id,I1,I2\n"P0,1,0\n' + b"".join(b"P%d,1,0\n" % i for i in range(20_000)),
+    ],
+    ids=["two open quotes", "longer than one csv field"],
+)
+def test_open_quotes_are_named_whatever_they_swallow(raw):
+    with pytest.raises(StorageError, match="tidak ditutup"):
+        parse_delimited(raw)
+
+
+def test_note_in_the_margin_is_not_a_respondent():
+    parsed = parse_xlsx(_xlsx([[None, "id", "I1"], [None, "S1", "A"], ["catatan"], [None, "S2", "B"]]))
+    assert parsed.person_labels == ["S1", "S2"]
+
+
 def test_quoted_name_with_a_line_break_is_still_read():
     parsed = parse_delimited(b'id,I1\n"Budi\nS",A\n"Ani ""An""",B\n"Cici" S,A')
     assert parsed.person_labels == ["Budi\nS", 'Ani "An"', "Cici S"]
@@ -546,17 +566,42 @@ def _with_part(raw: bytes, name: str, data: bytes) -> bytes:
     return buf.getvalue()
 
 
-def test_xlsx_sheet_in_a_folder_that_is_not_measured_is_refused():
-    sheet = f'<worksheet xmlns="{parsers.XLSX_NS}"><sheetData/></worksheet>'.encode()
-    with pytest.raises(StorageError, match="terlalu besar"):
-        parse_xlsx(_with_part(_xlsx([["id", "I1"], ["P1", 1]]), "xl/media/sheet1.xml", sheet))
+@pytest.mark.parametrize("root", [b"worksheet", b"x"])
+def test_xlsx_sheet_in_a_folder_that_is_not_measured_is_not_opened(root):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(_xlsx([["id", "I1"], ["P1", 1]]))) as src, zipfile.ZipFile(raw, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name).replace(b"xl/worksheets/sheet1.xml", b"xl/media/sheet1.xml")
+            data = data.replace(b"<worksheet", b"<" + root).replace(b"</worksheet", b"</" + root)
+            dst.writestr(name.replace("xl/worksheets/sheet1.xml", "xl/media/sheet1.xml"), data)
+    with pytest.raises(ValueError, match="tidak dapat dibaca"):
+        parse_xlsx(raw.getvalue())
 
 
-@pytest.mark.parametrize("name", ["xl/calcChain.xml", "xl/media/logo.png"])
+@pytest.mark.parametrize(
+    "name", ["xl/calcChain.xml", "xl/media/logo.png", "xl/media/logo.svg", "xl/drawings/legacyDrawing1.vml", "xl/comments/comment1.xml"]
+)
 def test_xlsx_large_part_that_is_never_opened_is_accepted(monkeypatch, name):
     monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
-    part = b"<calcChain>" + b'<c r="B2"/>' * 5_000 + b"</calcChain>" if name.endswith("xml") else b"\x89PNG" * 50_000
+    part = b"\x89PNG" * 50_000 if name.endswith("png") else b"<!DOCTYPE svg><svg>" + b'<c r="B2"/>' * 5_000 + b"</svg>"
     assert parse_xlsx(_with_part(_xlsx([["id", "I1"], ["P1", 1]]), name, part)).rows == [["1"]]
+
+
+@pytest.mark.parametrize(
+    "sheet_start",
+    [b"<!--" + b"x" * 2_500_000 + b"--><sheetData>", b'<z xmlns:a="x y"/><sheetData>'],
+    ids=["a long token the parser holds back", "a namespace only the gauge rejects"],
+)
+def test_xlsx_gauge_sees_what_the_reader_sees(monkeypatch, sheet_start):
+    """Fails with the wide-row message when openpyxl got to load the long row first."""
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 100_000)
+    row = b"<row>" + b"<c><v>1</v></c>" * 70_000 + b"</row></sheetData>"
+    raw = _xlsx(
+        [["id", "I1"], ["P1", 1]],
+        lambda xml: xml.replace(b"<sheetData>", sheet_start).replace(b"</sheetData>", row),
+    )
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(raw)
 
 
 def test_xlsx_cells_far_to_the_right_are_capped(monkeypatch):
