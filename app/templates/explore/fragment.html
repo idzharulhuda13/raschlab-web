@@ -48,7 +48,7 @@
           {% if loop.index0 in (0, 3, 4, 5, 7, 9, 11, 13) %}
             {% set h0 = item_ctx.headers[0][loop.index0] | trim if item_ctx.headers[0] | length > loop.index0 else '' %}
             {% set h1 = col | trim %}
-            <th scope="col" class="mono{% if loop.index0 != 13 %} num-col{% endif %}" aria-sort="none"><button type="button" class="th-sort" data-sort="{{ 'text' if h1 == 'PERSON' else 'number' }}" aria-label="Sortir kolom {{ (h0 ~ ' ' ~ h1) | trim }}">{{ h0 if (item_ctx.headers[1] | select('equalto', col) | list | length) > 1 else col }}</button></th>
+            <th scope="col" class="mono{% if loop.index0 != 13 %} num-col{% endif %}" aria-sort="none"><button type="button" class="th-sort" data-sort="{{ 'text' if loop.index0 == 13 else 'number' }}" aria-label="Sortir kolom {{ (h0 ~ ' ' ~ h1) | trim }}">{{ h0 if (item_ctx.headers[1] | select('equalto', col) | list | length) > 1 else col }}</button></th>
           {% else %}
             {% if col %}
               <th scope="col" class="mono{% if loop.index0 != 13 %} num-col{% endif %}">{{ col }}</th>
@@ -105,7 +105,7 @@
   <div class="chart-scroll">
     <div id="partisipan-chart" role="img" aria-label="Histogram sebaran partisipan pada skala logit"></div>
   </div>
-  <p class="chart-caption">Sebaran ability measure partisipan: {{ hist_ctx.total | id_num }} partisipan dalam {{ hist_ctx.bins | id_num }} bin selebar {{ hist_ctx.step }} logit.</p>
+  <p class="chart-caption">Sebaran ability measure partisipan: {{ hist_ctx.total | id_num }} partisipan dalam {{ hist_ctx.bins | id_num }} bin selebar {{ hist_ctx.step | id_num }} logit.</p>
   <script type="application/json" id="partisipan-hist-data">{{ hist_json | safe }}</script>
 </div>
 {% elif hist_error %}
@@ -230,6 +230,7 @@
   </div>
   <div class="alert {% if clean_audit.dihapus > 0 or clean_audit.ekstrem > 0 %}alert--warn{% else %}alert--fit{% endif %}" role="status">
     <p>{{ clean_audit.dihapus | id_num }} baris dihapus lewat daftar hapus dan {{ clean_audit.ekstrem | id_num }} baris dikecualikan sebagai ekstrem ({{ clean_audit.ekstrem_bawah | id_num }} bawah, {{ clean_audit.ekstrem_atas | id_num }} atas). {{ clean_audit.butir_dihapus | id_num }} butir dibuang sebelum penilaian.</p>
+    {% if clean_audit.kurang > 0 %}<p>{{ clean_audit.kurang | id_num }} baris tanpa jawaban sama sekali juga tidak ikut dihitung.</p>{% endif %}
   </div>
   {% else %}
   <div class="alert alert--info" role="status">
@@ -358,7 +359,7 @@
         {% endif %}
       </thead>
       {# One tbody per item (ENTRY, column 0) so an item's options read as one group; the engine's row order is
-         kept. The key option (SCORE, column 3, equals 1) gets a non-colour mark on its option code (column 4). #}
+         kept. The key option (SCORE VALUE, column 2, equals 1) gets a non-colour mark on its option code (column 1). #}
       <tbody class="opt-group">
         {% for row in option_paged %}
         {% if not loop.first and row[0] != loop.previtem[0] %}
@@ -369,7 +370,7 @@
           {% for cell in row %}
             {% if loop.index0 == 11 %}
               <td class="mono">{{ cell }}</td>
-            {% elif loop.index0 == 4 and row | length > 3 and row[3] | trim == '1' %}
+            {% elif loop.index0 == 1 and row | length > 2 and row[2] | trim == '1' %}
               <td class="num-col mono opt-key">{{ cell | id_num }}</td>
             {% else %}
               <td class="num-col mono">{{ cell | id_num }}</td>
@@ -630,7 +631,7 @@
   </div>
   {% if has_pair and not share_mode %}
   <div class="action-bar">
-    <a class="btn btn--secondary" href="/analyses/{{ analysis.id }}/export?table=bandingkan&from={{ compare_ctx.from_id }}&to={{ compare_ctx.to_id }}" aria-label="Unduh Excel tabel perbandingan">Unduh Excel</a>
+    <a class="btn btn--secondary" href="/analyses/{{ analysis.id }}/export?table=bandingkan&from={{ compare_ctx.from_id }}&to={{ compare_ctx.to_id }}{% if compare_ctx.over_se_only %}&over_se=1{% endif %}" aria-label="Unduh Excel tabel perbandingan">Unduh Excel</a>
   </div>
   {% endif %}
 </div>
