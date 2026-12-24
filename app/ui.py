@@ -5,10 +5,22 @@ app.main and app.auth, so a template can call it directly (for example
 ``{{ initials_for(user.email) }}``).
 """
 
+import datetime
 import re
 
 _PART_SEPARATORS = re.compile(r"[.\-_]")
 _LETTER = re.compile(r"[A-Za-z]")
+_WIB = datetime.timezone(datetime.timedelta(hours=7))
+
+
+def wib_date(epoch: int) -> str:
+    """Render an epoch as a date in the users' time zone; the server clock is UTC."""
+    return datetime.datetime.fromtimestamp(epoch, _WIB).strftime("%Y-%m-%d")
+
+
+def wib_label(epoch: int) -> str:
+    """Render an epoch as date and time in the users' time zone."""
+    return datetime.datetime.fromtimestamp(epoch, _WIB).strftime("%Y-%m-%d %H:%M WIB")
 
 
 def initials_for(account: str | None) -> str:

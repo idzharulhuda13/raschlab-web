@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import json
 from typing import Any
@@ -29,8 +28,9 @@ from app.analyze import (
 )
 from app.auth import _current_user, _gate_closed, templates
 from app.db import get_session
-from app.models import Analysis, AnalysisShare, Dataset, User
+from app.models import WITHOUT_BLOBS, Analysis, AnalysisShare, Dataset, User
 from app.security import now_epoch
+from app.ui import wib_label
 
 templates.env.filters["id_num"] = id_num
 
@@ -96,7 +96,7 @@ def owner_share_info(db: Session, analysis_id: int) -> dict[str, str] | None:
         return None
     if row.expires_at <= now_epoch():
         return {"expires_label": "kedaluwarsa"}
-    return {"expires_label": datetime.datetime.fromtimestamp(row.expires_at).strftime("%Y-%m-%d %H:%M")}
+    return {"expires_label": wib_label(row.expires_at)}
 
 
 class ExplorerDataError(Exception):
@@ -423,7 +423,7 @@ def get_explore(
     if analysis is None or analysis.user_id != user.id:
         raise HTTPException(status_code=404, detail=ANALYSIS_NOT_FOUND_MSG)
 
-    dataset = db.scalar(select(Dataset).where(Dataset.id == analysis.dataset_id))
+    dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id))
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail=DATASET_NOT_FOUND_MSG)
 
@@ -709,7 +709,7 @@ def render_explore(
                 "dataset_id": row.dataset_id,
                 "dataset_filename": row.filename,
                 "created_at": row.created_at,
-                "created_at_label": datetime.datetime.fromtimestamp(row.created_at).strftime("%Y-%m-%d %H:%M"),
+                "created_at_label": wib_label(row.created_at),
                 "mark_label": {
                     "dipakai": "Dipakai",
                     "arsip": "Arsip",
@@ -724,13 +724,13 @@ def render_explore(
             empty_reason = COMPARE_EMPTY_REASON_MSG if len(options) < 2 else None
 
         if from_analysis is not None and to_analysis is not None:
-            from_dataset = db.scalar(select(Dataset).where(Dataset.id == from_analysis.dataset_id))
-            to_dataset = db.scalar(select(Dataset).where(Dataset.id == to_analysis.dataset_id))
+            from_dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == from_analysis.dataset_id))
+            to_dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == to_analysis.dataset_id))
             from_fn = from_dataset.filename if from_dataset else ""
             to_fn = to_dataset.filename if to_dataset else ""
 
-            from_time = datetime.datetime.fromtimestamp(from_analysis.created_at).strftime("%Y-%m-%d %H:%M")
-            to_time = datetime.datetime.fromtimestamp(to_analysis.created_at).strftime("%Y-%m-%d %H:%M")
+            from_time = wib_label(from_analysis.created_at)
+            to_time = wib_label(to_analysis.created_at)
             statement = f"Membandingkan Analisis #{from_id} ({from_time}) dengan Analisis #{to_id} ({to_time})."
 
             if from_id == analysis.id:

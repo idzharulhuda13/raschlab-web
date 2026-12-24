@@ -1,4 +1,3 @@
-import datetime
 import logging
 from pathlib import Path
 import secrets
@@ -16,7 +15,7 @@ from app.emailer import EmailSendError, send_email
 from app.models import Analysis, Dataset, EmailToken, SessionRow, User
 from app.storage import MAX_CELLS, MAX_UPLOAD_BYTES
 from app.ratelimit import check_limit, client_ip
-from app.ui import initials_for
+from app.ui import initials_for, wib_date
 from app.security import (
     hash_password,
     hash_token,
@@ -422,7 +421,7 @@ def get_account(request: Request, db: Session = Depends(get_session)):
     user = _current_user(request, db)
     if user is None:
         return RedirectResponse("/login", 303)
-    created_at_str = datetime.datetime.fromtimestamp(user.created_at).strftime("%Y-%m-%d")
+    created_at_str = wib_date(user.created_at)
     file_count = db.execute(
         select(func.count()).select_from(Dataset).where(Dataset.user_id == user.id)
     ).scalar_one()
@@ -446,7 +445,7 @@ def get_account(request: Request, db: Session = Depends(get_session)):
         last_analysis = {
             "id": last_row.id,
             "status": last_row.status,
-            "created_at": datetime.datetime.fromtimestamp(last_row.created_at).strftime("%Y-%m-%d"),
+            "created_at": wib_date(last_row.created_at),
             "filename": last_row.filename,
         }
     return templates.TemplateResponse(

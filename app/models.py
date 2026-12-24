@@ -1,7 +1,7 @@
 from typing import Optional
 
 from sqlalchemy import BigInteger, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint, text
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, defer, mapped_column
 
 
 class Base(DeclarativeBase):
@@ -60,6 +60,10 @@ class Dataset(Base):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     committed_at: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     matrix_gzip: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+
+
+# The upload and the matrix run to megabytes; both load on first access where they are needed.
+WITHOUT_BLOBS = (defer(Dataset.raw_gzip), defer(Dataset.matrix_gzip))
 
 
 class Analysis(Base):

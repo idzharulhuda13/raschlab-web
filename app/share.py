@@ -13,7 +13,7 @@ from app.config import settings
 from app.db import get_session
 from app.explore import PAGE_NOT_FOUND_MSG, render_explore
 from app.analysis import verified_demo_id
-from app.models import Analysis, AnalysisShare, Dataset
+from app.models import WITHOUT_BLOBS, Analysis, AnalysisShare, Dataset
 from app.ratelimit import check_limit, client_ip
 from app.security import (
     hash_password,
@@ -81,7 +81,7 @@ def resolve_share(db: Session, raw_token: str):
     if analysis is None or analysis.status != "done" or analysis.user_id != row.user_id:
         return None
     dataset = db.scalar(
-        select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == row.user_id)
+        select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id, Dataset.user_id == row.user_id)
     )
     if dataset is None:
         return None
@@ -129,7 +129,7 @@ def resolve_demo(db: Session):
     if analysis is None or analysis.status != "done":
         return None
     dataset = db.scalar(
-        select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
+        select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id, Dataset.user_id == analysis.user_id)
     )
     if dataset is None:
         return None
@@ -213,7 +213,7 @@ def _owner_analysis(request: Request, db: Session, analysis_id: int):
     if analysis is None or analysis.user_id != user.id or analysis.status != "done":
         raise HTTPException(status_code=404, detail=PAGE_NOT_FOUND_MSG)
     dataset = db.scalar(
-        select(Dataset).where(Dataset.id == analysis.dataset_id, Dataset.user_id == user.id)
+        select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id, Dataset.user_id == user.id)
     )
     if dataset is None:
         raise HTTPException(status_code=404, detail=PAGE_NOT_FOUND_MSG)
