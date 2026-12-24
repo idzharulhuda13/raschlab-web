@@ -14,6 +14,8 @@ import zipfile
 from xml.parsers import expat
 from typing import Any, Iterable, NamedTuple
 from openpyxl.reader.excel import ExcelReader
+from openpyxl.styles.stylesheet import apply_stylesheet
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from raschlab.control import NUMERIC_DIRECTIVES
 from app.storage import (
@@ -170,6 +172,7 @@ XLSX_RECORDS: dict[str, tuple[str, int]] = {
     f"{XLSX_NS}}}worksheet": (f"{XLSX_NS}}}row", 3),
     f"{XLSX_NS}}}sst": (f"{XLSX_NS}}}si", 2),
 }
+XLSX_CELL, XLSX_FORMULA, XLSX_VALUE, XLSX_CALC = (f"{XLSX_NS}}}{tag}" for tag in ("c", "f", "v", "calcPr"))
 # Parts openpyxl does not need for the cells, and which may be legitimately large. They are not measured,
 # so the reader is not allowed to see them either: a sheet stored under one of these names does not open.
 XLSX_UNREAD_PARTS: tuple[str, ...] = (
@@ -177,6 +180,8 @@ XLSX_UNREAD_PARTS: tuple[str, ...] = (
     "xl/embeddings/",
     "xl/pivotCache/",
     "xl/drawings/",
+    "xl/charts/",
+    "xl/externalLinks/",
     "xl/comments",
     "xl/threadedComments/",
     "xl/calcChain.xml",
@@ -301,6 +306,10 @@ OPEN_QUOTE_MSG = (
 XLSX_TOO_BIG_MSG = (
     "Isi berkas XLSX terlalu besar setelah dibuka. "
     "Salin tabel respon ke berkas baru, atau simpan sebagai CSV, lalu unggah lagi."
+)
+XLSX_FORMULA_MSG = (
+    "Berkas XLSX memuat rumus yang belum dihitung, jadi nilainya belum ada. "
+    "Buka berkas itu di Excel atau LibreOffice, simpan sebagai CSV, lalu unggah CSV-nya."
 )
 
 
@@ -434,16 +443,27 @@ def parse_delimited(raw: bytes) -> ParsedDataset:
     delimiter = _sniff_delimiter(non_empty[:10])
     reader = csv.reader((line + "\n" for line in lines + end_mark), delimiter=delimiter)
 
+    def quotes_all_match() -> bool:
+        try:
+            for _ in csv.reader((line + "\n" for line in lines), delimiter=delimiter, strict=True):
+                pass
+        except csv.Error:
+            return False
+        return True
+
     def cell_rows() -> Iterable[list[str]]:
         separators = 0
         try:
             for row in reader:
                 if row == end_mark:
                     return
-                separators = separators or len(row) - 1
-                # Two unclosed quotes close each other: the cell between them holds whole rows.
+                is_header, separators = not separators, separators or len(row) - 1
+                # Two unclosed quotes close each other: the cell between them holds whole rows. A long
+                # question used as a column name looks the same but is quoted properly. Among respondents
+                # even proper quoting proves nothing: "Budi,1,0 / Ani",1,1 is valid and loses Budi.
                 if separators and any("\n" in c and c.count(delimiter) >= separators for c in row):
-                    break
+                    if not (is_header and quotes_all_match()):
+                        break
                 yield [c.strip() for c in row]
         except csv.Error:
             pass  # one cell longer than the csv module allows, which only an open quote produces
@@ -455,13 +475,20 @@ def parse_delimited(raw: bytes) -> ParsedDataset:
 class _XlsxGauge:
     """Measure how much XML openpyxl would hold at once, with the same parser it uses.
 
+    Only a finished record is freed; whatever stands between two records stays in memory until the end.
     Counting closing tags as text is not enough: a comment, a nested row or a foreign namespace all
     look like the end of a record while the real row keeps growing.
     """
 
     def __init__(self) -> None:
-        self.depth = self.records = self.fed = self.freed_at = 0
+        self.depth = self.records = self.fed = self.freed = self.opened_at = 0
+        self.is_empty = False
+        self.chunk = b""
+        self.root = ""
         self.record: tuple[str, int] | None = None
+        self.cell_type: str | None = None
+        self.result: str | None = None  # of the formula in this cell; None when the cell holds no formula
+        self.has_formula = self.has_result = self.lacks_result = self.recalculates = False
         # The separator ElementTree uses: with another one, a crafted namespace fails here but not there.
         self.parser = expat.ParserCreate(namespace_separator="}")
         self.parser.StartElementHandler = self._start
@@ -471,32 +498,69 @@ class _XlsxGauge:
     def _refuse(self, *_: Any) -> None:
         raise _StorageError(XLSX_TOO_BIG_MSG)
 
-    def _start(self, name: str, _: Any) -> None:
+    def _start(self, name: str, attributes: dict[str, str]) -> None:
         if not self.depth:
-            self.record = XLSX_RECORDS.get(name)
+            self.root, self.record = name, XLSX_RECORDS.get(name)
         self.depth += 1
+        if (name, self.depth) == self.record:
+            self.opened_at, self.is_empty = self.parser.CurrentByteIndex, True
+            return
+        self.is_empty = False
+        if name == XLSX_CELL:
+            self.cell_type = attributes.get("t")
+        elif name == XLSX_FORMULA:
+            self.has_formula, self.result = True, ""
+        elif name == XLSX_VALUE and self.result is not None:
+            self.parser.CharacterDataHandler = self._text
+        elif name == XLSX_CALC:
+            # Not openpyxl's calcPr.fullCalcOnLoad: that one defaults to True for every file Excel saves.
+            self.recalculates = attributes.get("fullCalcOnLoad") in ("1", "true")
+
+    def _text(self, text: str) -> None:
+        self.result = text  # the last piece is enough to tell a result from none
 
     def _end(self, name: str) -> None:
+        if name == XLSX_VALUE:
+            self.parser.CharacterDataHandler = None
+        elif name == XLSX_CELL and self.result is not None:
+            # A formula that yields an empty text is stored as t="str".
+            self.lacks_result = self.lacks_result or not (self.result or self.cell_type == "str")
+            self.has_result = self.has_result or self.result not in ("", "0")
+            self.result = None
         if (name, self.depth) == self.record:
             self.records += 1
-            self._check(self.parser.CurrentByteIndex)
-            self.freed_at = self.parser.CurrentByteIndex
+            # The parser points after <row/> but before </row>. When an empty record could be either, count
+            # it as the first: that frees a few bytes too little, never too much.
+            closed_at = self.parser.CurrentByteIndex
+            tag = b"</" + name[len(XLSX_NS) + 1 :].encode()
+            in_chunk = closed_at - (self.fed - len(self.chunk))
+            if not self.is_empty or (in_chunk >= 0 and self.chunk.startswith(tag, in_chunk)):
+                closed_at += len(tag) + 1
+            self._check(closed_at)
+            self.freed += closed_at - self.opened_at
         self.depth -= 1
 
     def _check(self, position: int) -> None:
-        if position - self.freed_at > XLSX_MAX_STRETCH:
+        if position - self.freed > XLSX_MAX_STRETCH:
             self._refuse()
 
     def feed(self, chunk: bytes) -> None:
+        self.chunk = chunk
         self.fed += len(chunk)
         self.parser.Parse(chunk)
         # Not the parser's own position: it holds back an unfinished token and stays behind.
         self._check(self.fed)
 
 
-def _reject_xlsx_bomb(raw: bytes) -> None:
-    """Stream every part once and refuse a workbook that would not fit in memory when parsed."""
+def _measure_xlsx(raw: bytes) -> tuple[dict[str, str], set[str]]:
+    """Stream every part once and refuse a workbook that would not fit in memory when parsed.
+
+    Returns the root element of each part, and the parts whose formulas nobody calculated. openpyxl stores
+    no result; xlsxwriter stores 0 everywhere and asks for a recalculation on load. Read as they are,
+    those cells would count as missing or wrong.
+    """
     unpacked = records = 0
+    roots, no_result, all_zero, recalculates = {}, set(), set(), False
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         for info in archive.infolist():
             if info.filename.startswith(XLSX_UNREAD_PARTS):
@@ -514,6 +578,13 @@ def _reject_xlsx_bomb(raw: bytes) -> None:
                     if unpacked > XLSX_MAX_UNPACKED or records + gauge.records > XLSX_MAX_RECORDS:
                         raise _StorageError(XLSX_TOO_BIG_MSG)
             records += gauge.records
+            roots[info.filename] = gauge.root
+            recalculates = recalculates or gauge.recalculates
+            if gauge.lacks_result:
+                no_result.add(info.filename)
+            if gauge.has_formula and not gauge.has_result:
+                all_zero.add(info.filename)
+    return roots, no_result | all_zero if recalculates else no_result
 
 
 def _xlsx_rows(ws: Any) -> Iterable[list[str]]:
@@ -545,18 +616,35 @@ def parse_xlsx(raw: bytes) -> ParsedDataset:
         )
 
     try:
-        _reject_xlsx_bomb(raw)
-        reader = ExcelReader(io.BytesIO(raw), read_only=True, data_only=True)
-        for name in [n for n in reader.archive.NameToInfo if n.startswith(XLSX_UNREAD_PARTS)]:
-            del reader.archive.NameToInfo[name]
-        reader.read()
-        wb = reader.wb
-        try:
-            if not wb.sheetnames:
-                return ParsedDataset(person_labels=[], item_labels=[], rows=[])
-            return _build_table(_xlsx_rows(wb[wb.sheetnames[0]]))
-        finally:
-            wb.close()
+        roots, uncalculated = _measure_xlsx(raw)
+        reader = ExcelReader(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+        with reader.archive as archive:
+            measured = {n: i for n, i in archive.NameToInfo.items() if not n.startswith(XLSX_UNREAD_PARTS)}
+
+            def allow(kind: str | None) -> None:
+                # Records are freed only by the reader made for them, so a part that was measured as a sheet
+                # opens as nothing else, and the unmeasured parts do not open at all.
+                archive.NameToInfo.clear()
+                for name, info in measured.items():
+                    if roots[name] not in XLSX_RECORDS or roots[name] == kind:
+                        archive.NameToInfo[name] = info
+
+            # Not reader.read(): it opens every sheet, so a chart on its own tab would need its drawing,
+            # and a part listed many times would be parsed as often while it was measured once.
+            allow(f"{XLSX_NS}}}sst")
+            reader.read_manifest()
+            reader.read_strings()
+            allow(None)
+            reader.read_workbook()
+            apply_stylesheet(archive, reader.wb)
+            allow(f"{XLSX_NS}}}worksheet")
+            for sheet, rel in reader.parser.find_sheets():
+                if rel.Type.endswith("/worksheet"):
+                    if rel.target in uncalculated:
+                        raise _StorageError(XLSX_FORMULA_MSG)
+                    ws = ReadOnlyWorksheet(reader.wb, sheet.name, rel.target, reader.shared_strings)
+                    return _build_table(_xlsx_rows(ws))
+            return ParsedDataset(person_labels=[], item_labels=[], rows=[])
     except _StorageError:
         raise
     except Exception as exc:
