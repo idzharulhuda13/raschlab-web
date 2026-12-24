@@ -99,6 +99,11 @@ def owner_share_info(db: Session, analysis_id: int) -> dict[str, str] | None:
     return {"expires_label": datetime.datetime.fromtimestamp(row.expires_at).strftime("%Y-%m-%d %H:%M")}
 
 
+def _json_island(data: Any) -> str:
+    """JSON for a <script> element: neither ``</script>`` nor ``<!--`` in a label may reach the HTML parser."""
+    return json.dumps(data, separators=(",", ":")).replace("</", "<\\/").replace("<!--", "\\u003c!--")
+
+
 class ExplorerDataError(Exception):
     """Raised when Wright map or item data is malformed or empty."""
 
@@ -120,17 +125,14 @@ def build_person_histogram(payload: dict[str, Any]) -> dict[str, Any]:
         bins.append([f"{measure:.2f}", persons])
     bins.sort(key=lambda item: float(item[0]))
     total = sum(item[1] for item in bins)
-    step = "0.25"
-    if len(bins) > 1:
-        delta = abs(float(bins[1][0]) - float(bins[0][0]))
-        if delta > 0:
-            step = f"{delta:.2f}"
     return {
         "schema": 1,
         "bins": bins,
         "total": total,
         "filled": sum(1 for item in bins if item[1] > 0),
-        "step": step,
+        # The engine's fixed bin width. The gap between two bins cannot stand in for it: with one
+        # decimal the bin measures are rounded to 0.2 or 0.3 apart.
+        "step": "0.25",
         "min": bins[0][0] if bins else None,
         "max": bins[-1][0] if bins else None,
     }
@@ -139,11 +141,18 @@ def build_person_histogram(payload: dict[str, Any]) -> dict[str, Any]:
 def build_wright_payload(
     wright_rows: list[list[str]],
     item_rows: list[list[str]],
+    person_rows: list[list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Parse raw CSV rows into client-facing Wright map schema 1 structure."""
+    """Parse raw CSV rows into client-facing Wright map schema 1 structure.
+
+    The engine also counts persons without a measure (extreme, deleted, no answers). Given the person
+    table only the measured ones are counted, so the map covers the same persons as PERSON COUNT, also
+    for runs stored by an engine that left those persons out of the table altogether.
+    """
     if not wright_rows or not wright_rows[0] or wright_rows[0][0] != "MEASURE":
         raise ExplorerDataError("Header MEASURE tidak ditemukan pada baris pertama peta Wright.")
 
+    measured = {row[0].strip() for row in (person_rows or [])[2:] if len(row) > 3 and row[3].strip()}
     bins: list[list[str]] = []
     for row in wright_rows:
         if not row:
@@ -153,6 +162,8 @@ def build_wright_payload(
         except (ValueError, TypeError):
             continue
         nr_person = (row[1].strip() if len(row) > 1 else "") or "0"
+        if measured and len(row) > 6:
+            nr_person = str(len(measured.intersection(row[6].split())))
         nr_item = (row[3].strip() if len(row) > 3 else "") or "0"
         item_entries = row[7] if len(row) > 7 else ""
         bins.append([row[0], nr_person, nr_item, item_entries])
@@ -229,8 +240,9 @@ def _moved_over_se(m_from: str, m_to: str, se: float | None) -> bool:
     if se is None:
         return False
     try:
-        return abs(float(m_to) - float(m_from)) > se
-    except (TypeError, ValueError):
+        # Decimal: in floats 1.10 - 0.90 exceeds 0.20.
+        return abs(Decimal(m_to) - Decimal(m_from)) > Decimal(str(se))
+    except (TypeError, ArithmeticError):
         return False
 
 
@@ -252,6 +264,10 @@ def build_compare_pairs(
                     continue
                 data.append(r)
         return data
+
+    def _has_measure(row: list[str]) -> bool:
+        """False for an item deleted from the run: its row stays in the table with blank statistics."""
+        return len(row) > 3 and bool(row[3].strip())
 
     def _calc_delta(m_from: str, m_to: str) -> str:
         try:
@@ -284,7 +300,7 @@ def build_compare_pairs(
         from_items: dict[str, tuple[int, str, str]] = {}
         for r in from_data:
             lbl = r[13].strip() if len(r) > 13 else ""
-            if not lbl:
+            if not lbl or not _has_measure(r):
                 continue
             entry = int(r[0])
             m = r[3] if len(r) > 3 else ""
@@ -295,7 +311,7 @@ def build_compare_pairs(
         to_rows_by_label: dict[str, list[str]] = {}
         for r in to_data:
             lbl = r[13].strip() if len(r) > 13 else ""
-            if not lbl:
+            if not lbl or not _has_measure(r):
                 continue
             entry = int(r[0])
             m = r[3] if len(r) > 3 else ""
@@ -330,7 +346,7 @@ def build_compare_pairs(
     elif not from_has_labels and not to_has_labels and len(from_data) == len(to_data) and len(from_data) > 0:
         key_used = "entry"
         from_by_entry: dict[int, tuple[int, str, str]] = {}
-        for r in from_data:
+        for r in filter(_has_measure, from_data):
             entry = int(r[0])
             lbl = r[13] if len(r) > 13 else ""
             m = r[3] if len(r) > 3 else ""
@@ -339,7 +355,7 @@ def build_compare_pairs(
 
         to_by_entry: dict[int, tuple[int, str, str]] = {}
         to_rows_by_entry: dict[int, list[str]] = {}
-        for r in to_data:
+        for r in filter(_has_measure, to_data):
             entry = int(r[0])
             lbl = r[13] if len(r) > 13 else ""
             m = r[3] if len(r) > 3 else ""
@@ -590,10 +606,10 @@ def render_explore(
 
     if fragment is None:
         try:
-            payload = build_wright_payload(wright_rows, item_rows)
+            payload = build_wright_payload(wright_rows, item_rows, person_rows)
             payload["misfit_threshold"] = misfit_threshold
             payload["misfit_value"] = misfit_value
-            context["payload_json"] = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+            context["payload_json"] = _json_island(payload)
         except (ExplorerDataError, ValueError, IndexError, KeyError):
             context["wright_error"] = WRIGHT_ERROR_MSG
 
@@ -624,8 +640,8 @@ def render_explore(
         }
         context["page_person"] = person_paged.page
         try:
-            histogram = build_person_histogram(build_wright_payload(wright_rows, item_rows))
-            context["hist_json"] = json.dumps(histogram, separators=(",", ":")).replace("</", "<\\/")
+            histogram = build_person_histogram(build_wright_payload(wright_rows, item_rows, person_rows))
+            context["hist_json"] = _json_island(histogram)
             context["hist_ctx"] = {
                 "total": histogram["total"],
                 "bins": len(histogram["bins"]),
@@ -657,14 +673,15 @@ def render_explore(
             infit_idx = _infit_mnsq_column(item_rows)
             if infit_idx != -1:
                 item_data_rows = item_rows[2:]
-                n_item = len(item_data_rows)
                 for r in item_data_rows:
                     if infit_idx < len(r):
                         try:
-                            if float(r[infit_idx]) >= misfit_value:
-                                n_misfit += 1
+                            infit = float(r[infit_idx])
                         except (ValueError, TypeError):
-                            pass
+                            continue  # deleted item: blank statistics, not part of ITEM COUNT
+                        n_item += 1
+                        if infit >= misfit_value:
+                            n_misfit += 1
         context["clean_audit"] = clean_audit
         context["n_misfit"] = n_misfit
         context["n_item"] = n_item
@@ -778,7 +795,7 @@ def render_explore(
                 "over_se_only": over_se,
                 "pairs": cmp_pairs,
             }
-            cmp_data_json = json.dumps(cmp_payload, separators=(",", ":")).replace("</", "<\\/")
+            cmp_data_json = _json_island(cmp_payload)
 
             context["compare_ctx"] = {
                 "options": options,

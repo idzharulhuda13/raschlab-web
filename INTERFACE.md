@@ -460,7 +460,8 @@ All values are strings exactly as stored in the CSVs; `ENTRY` is the only intege
 - Templates: `tabs`, `tab`, `explorer-panel`, `chart-scroll`, `readout`, `search-bar`, `compare-strip`, `header-actions`.
 - JavaScript/CSS only (never in a template): `wright-item-tick`, `tick-mark`, `focus-ring`, `label-leader`, `delta-row`.
 - Wright item label layout (frozen; a change here is a contract change, not a style tweak):
-  - `LABEL_BOX_W = 38`, `LABEL_PITCH = 46`, `ITEM_TOP = 54`, `LABEL_ROWS_MAX = 12` (viewBox units).
+  - `LABEL_BOX_W = 38`, `LABEL_PITCH = 46`, `ITEM_TOP = 54`, `LABEL_ROWS_MAX = 12` (viewBox units; the
+    row limit grows only when the items outnumber the grid, so every item is drawn).
     The pitch is wider than a box, so two label boxes can never overlap however tightly the item
     measures cluster. A full column spills to the nearest column with room instead of running down.
   - The canvas height derives from the tallest column after placement, so the strip never clips.
@@ -631,7 +632,8 @@ on the page and repaints all of them on a theme swap. It previously kept only th
 page that also draws the map the histogram stayed in the light palette while the rest of the page switched
 (the measured symptom: bar `rgb(14,90,71)` under `data-theme="dark"` with `--accent` already `#63D8A8`).
 
-**Invariant the tests enforce.** The histogram is the map's `NR_PERSON` column verbatim, bin for bin, so
+**Invariant the tests enforce.** The histogram repeats the map payload's person counts, bin for bin. Those are
+the persons of the bin whose MEASURE is filled in the person table, which can be fewer than `NR_PERSON`, so
 `build_person_histogram` must never re-bin.
 ## F10: audit-fix batch — the listed rows are read-only (2026-09-26)
 

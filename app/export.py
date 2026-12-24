@@ -1,6 +1,8 @@
 """Module for exporting RaschLab analysis tables to XLSX format."""
 
 import io
+import re
+import zipfile
 import openpyxl
 from openpyxl.cell import WriteOnlyCell
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -43,8 +45,11 @@ SUBSUBTES_NUMERIC = {i: "summary" for i in range(len(SUBSUBTES_SUMMARY_COLUMNS))
 # Counts and the two measured columns are real numbers in Excel; the item-number
 # lists stay raw text so "23, 24" keeps its shape.
 TABULASI_SUMMARY_NUMERIC = {3: "int", 5: "int", 7: "int"}
-TABULASI_ITEM_NUMERIC = {6: "int", 7: "float"}
+TABULASI_ITEM_NUMERIC = {2: "int", 6: "int", 7: "float"}
 TABLE_NUMERIC = {"ringkasan": SUMMARY_NUMERIC, "wright": WRIGHT_NUMERIC, "frekuensi": FREQ_NUMERIC, "subsubtes": SUBSUBTES_NUMERIC, "tabulasi": TABULASI_SUMMARY_NUMERIC, "tabulasi_butir": TABULASI_ITEM_NUMERIC}
+# What XML 1.0 cannot carry. openpyxl's own pattern misses the last two.
+ILLEGAL_CHARACTERS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+FORMULA_CELL_RE = re.compile(rb"<c ([^>]*)><f>([^<]*)</f><v ?(?:/>|></v>)</c>")
 EXPORT_MAX_ROWS = 1_048_000
 EXPORT_MAX_CELLS = 2_500_000
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -61,7 +66,7 @@ def build_xlsx(sheet_title: str, rows: list[list[str]], header_rows: int, numeri
     for r_idx, row in enumerate(rows):
         row_cells = []
         for c_idx, raw in enumerate(row):
-            value = "" if raw is None else str(raw)
+            value = "" if raw is None else ILLEGAL_CHARACTERS_RE.sub("", str(raw))
             if r_idx < header_rows:
                 row_cells.append(WriteOnlyCell(ws, value=value or None))
                 continue
@@ -130,10 +135,34 @@ def place_by_header(stored_names: list[str], row: list[str], engine_names: list[
     return placed
 
 
+def _formulas_to_text(workbook: io.BytesIO) -> bytes:
+    """Turn every formula cell of the engine's workbook back into text.
+
+    The engine stores a leading "=" as a live formula and writes none of its own, so each one is a
+    label from the uploaded file. Edited as XML: reopening a large workbook takes longer than a request may.
+    """
+    out = io.BytesIO()
+    with zipfile.ZipFile(workbook) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            part = src.read(info)
+            if info.filename.startswith("xl/worksheets/"):
+                part = FORMULA_CELL_RE.sub(
+                    rb'<c \1 t="inlineStr"><is><t xml:space="preserve">=\2</t></is></c>', part
+                )
+            dst.writestr(info, part)
+    return out.getvalue()
+
+
 def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] | None = None) -> bytes:
     """Build the combined XLSX workbook and return its bytes (plus subsubtes when stored)."""
     if tables is None:
         tables = load_tables(analysis)
+
+    # Clean before anything looks at the cells: a control character in front of "=" would hide a formula.
+    tables = {
+        name: [[ILLEGAL_CHARACTERS_RE.sub("", str(cell)) for cell in row] for row in rows]
+        for name, rows in tables.items()
+    }
 
     def _get_stored(table_key: str) -> list[list[str]] | None:
         filename = TABLE_KEYS.get(table_key)
@@ -201,6 +230,8 @@ def build_workbook_bytes(analysis: Analysis, tables: dict[str, list[list[str]]] 
             else None
         ),
     )
+    if any(str(cell).startswith("=") for rows in tables.values() for row in rows for cell in row):
+        return _formulas_to_text(buf)
     return buf.getvalue()
 
 

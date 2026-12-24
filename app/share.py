@@ -220,6 +220,14 @@ def _owner_analysis(request: Request, db: Session, analysis_id: int):
     return user, analysis, dataset
 
 
+@router.get("/analyses/{id}/share")
+def reopen_shared(id: int, request: Request, db: Session = Depends(get_session)):
+    """The page that shows a new link stays at this address, so its tabs and a reload ask for it."""
+    _owner_analysis(request, db, id)
+    query = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(f"/analyses/{id}/explore{query}", status_code=303)
+
+
 @router.post("/analyses/{id}/share")
 def create_share(
     id: int,
