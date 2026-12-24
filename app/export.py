@@ -16,7 +16,7 @@ from app.explore import (
     PAGE_NOT_FOUND_MSG,
     build_compare_pairs,
 )
-from app.models import Analysis, Dataset
+from app.models import WITHOUT_BLOBS, Analysis, Dataset
 from app.ratelimit import check_limit, client_ip
 from raschlab.report import (
     SUBSUBTES_SUMMARY_COLUMNS,
@@ -254,7 +254,7 @@ def export_table(id: int, request: Request, table: str | None = None,
     if analysis is None or analysis.user_id != user.id:
         raise HTTPException(status_code=404, detail=ANALYSIS_NOT_FOUND_MSG)
 
-    dataset = db.scalar(select(Dataset).where(Dataset.id == analysis.dataset_id))
+    dataset = db.scalar(select(Dataset).options(*WITHOUT_BLOBS).where(Dataset.id == analysis.dataset_id))
     if dataset is None or dataset.user_id != user.id:
         raise HTTPException(status_code=404, detail=DATASET_NOT_FOUND_MSG)
 

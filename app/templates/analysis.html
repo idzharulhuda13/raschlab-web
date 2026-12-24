@@ -8,7 +8,7 @@
 {# The dashboard's header pattern (DESIGN.md, "The dashboard": the frame, top to bottom): crumbs, the file
    name as the title, status chips, actions on the right, provenance one click away. #}
 <header class="dash-head">
-  {% if query_msg == 'analyzed' %}
+  {% if query_msg == 'analyzed' and status in ('running', 'queued') %}
   <div class="alert alert--fit" role="status">
     Analisis berhasil dimulai. Tunggu hingga berstatus Selesai, lalu buka dashboard hasilnya.
   </div>
@@ -98,6 +98,11 @@
     <strong>Analisis Gagal</strong>
     <p>{{ error }}</p>
   </div>
+  {% if delete_lists %}
+  {# A failed run stores only the list's name, so a one-click retry would silently analyse every row. #}
+  <p>Analisis ini memakai daftar hapus yang isinya tidak tersimpan. Pilih atau unggah ulang daftarnya di pengaturan.</p>
+  <a href="/datasets/{{ dataset.id }}/analysis-settings" class="btn btn--primary">Buka Pengaturan Analisis</a>
+  {% else %}
   <form method="post" action="/datasets/{{ dataset.id }}/analyze" data-loading="Memproses analisis…">
     <input type="hidden" name="misfit" value="{{ params.get('misfit', 1.5) }}">
     <input type="hidden" name="mode" value="{{ params.get('mode', 'compat') }}">
@@ -105,6 +110,7 @@
     {% if anchor_band %}<input type="hidden" name="inherit_anchors" value="{{ analysis.id }}">{% endif %}
     <button type="submit" class="btn btn--primary">Jalankan Ulang</button>
   </form>
+  {% endif %}
 </section>
 {% endif %}
 {% endblock %}

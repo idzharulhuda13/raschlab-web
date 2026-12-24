@@ -4,7 +4,6 @@ Verifies limits, tokens, transitions, accessibility, theme toggle, contrast rati
 and template class inventory without network or external services.
 """
 
-import datetime
 import json
 from pathlib import Path
 import re
@@ -18,7 +17,7 @@ from app.db import SessionLocal
 from app.models import Analysis, Dataset, SessionRow, User
 from app.security import hash_password, hash_token, new_token, now_epoch
 from app.storage import MAX_CELLS, MAX_UPLOAD_BYTES
-from app.ui import initials_for
+from app.ui import initials_for, wib_date
 
 
 def _create_authenticated_user(client: TestClient, email: str = "contract_tester@example.test") -> int:
@@ -606,7 +605,7 @@ def test_account_populated_state_shows_counts_limits_and_last_analysis(client: T
 
     with SessionLocal() as db:
         created_at = db.scalar(select(Analysis.created_at).where(Analysis.id == analysis_id))
-    expected_date = datetime.datetime.fromtimestamp(created_at).strftime("%Y-%m-%d")
+    expected_date = wib_date(created_at)
 
     assert expected_date in html
     assert "matriks_ujian.csv" in html
