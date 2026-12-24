@@ -78,8 +78,4 @@ def health():
 
 @app.get("/health/db")
 def health_db():
-    status, detail = check_db()
-    data = {"db": status}
-    if detail is not None:
-        data["detail"] = detail
-    return data
+    return {"db": check_db()}

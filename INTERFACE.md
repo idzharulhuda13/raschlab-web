@@ -25,13 +25,13 @@ in the same repo). Names here are final; do not rename anything.
 |---|---|---|
 | `/` | GET | renders `gate.html` while `GATE_OPEN` is not `true`. 200, no database call. |
 | `/health` | GET | `{"status":"ok","version":"<APP_VERSION>","commit":"<short sha or 'dev'>"}`. No database call, no template. |
-| `/health/db` | GET | `{"db":"ok"}` after `SELECT 1`, `{"db":"unconfigured"}` when `DATABASE_URL` is missing, `{"db":"error","detail":"<message>"}` on failure. Always HTTP 200 so a monitor can read the body. |
+| `/health/db` | GET | `{"db":"ok"}` after `SELECT 1`, `{"db":"unconfigured"}` when `DATABASE_URL` is missing, `{"db":"error"}` on failure (the driver message goes to the log only). Always HTTP 200 so a monitor can read the body. |
 | `/static/*` | GET | static files from `app/static` |
 
 ## Python module contracts
 
 - `app/config.py`: `class Settings` with attributes `database_url: str | None`, `port: int`, `app_env: str`, `gate_open: bool`, `app_version: str`, and a module-level `settings = Settings.from_env()`.
-- `app/db.py`: `engine` (created lazily so a missing DSN does not crash import), `SessionLocal`, `def get_session()` FastAPI dependency, `def check_db() -> tuple[str, str | None]` returning `(status, detail)`.
+- `app/db.py`: `engine` (created lazily so a missing DSN does not crash import), `SessionLocal`, `def get_session()` FastAPI dependency, `def check_db() -> str` returning the status.
 - `app/main.py`: `app = FastAPI(...)`, includes `StaticFiles` at `/static`, defines the four routes above, and `APP_VERSION = "0.1.0"`.
 
 ## Templates (Jinja2, `app/templates/`)

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Generator
 from typing import Any
 from sqlalchemy import Engine, create_engine, text
@@ -5,6 +6,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 
+logger = logging.getLogger(__name__)
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 
@@ -44,18 +46,20 @@ def get_session() -> Generator[Session, None, None]:
         session.close()
 
 
-def check_db() -> tuple[str, str | None]:
+def check_db() -> str:
     if not settings.database_url:
-        return ("unconfigured", None)
+        return "unconfigured"
     try:
         engine = get_engine()
         if engine is None:
-            return ("unconfigured", None)
+            return "unconfigured"
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        return ("ok", None)
-    except Exception as exc:
-        return ("error", str(exc))
+        return "ok"
+    except Exception:
+        # The driver message names the host and the user, and this endpoint is public.
+        logger.exception("database health check failed")
+        return "error"
 
 
 def __getattr__(name: str) -> Any:
