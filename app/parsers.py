@@ -164,6 +164,10 @@ XLSX_MAX_ROWS: int = 1_048_576
 XLSX_MAX_STRETCH: int = 3 * 1024 * 1024
 XLSX_MAX_UNPACKED: int = 256 * 1024 * 1024
 XLSX_MAX_RECORDS: int = XLSX_MAX_ROWS
+# Two things outlive a finished row: its attributes other than r and spans (about 64 bytes each beside the
+# text), and every distinct element or attribute name.
+XLSX_MAX_ROW_ATTRIBUTES: int = 128 * 1024 * 1024
+XLSX_MAX_NAMES: int = 10_000
 # openpyxl pads each row to its rightmost cell: one stray cell in column XFD costs 16,384 cells.
 XLSX_MAX_PADDED_CELLS: int = 20_000_000
 XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -301,7 +305,8 @@ KEY_ROW_GAP_MSG = (
 TOTAL_ROW_MSG = "Baris '{label}' (baris ke-{row}) berisi ringkasan, bukan peserta. Hapus baris itu, lalu unggah lagi."
 OPEN_QUOTE_MSG = (
     "Ada tanda kutip (\") yang tidak ditutup, jadi beberapa baris terbaca sebagai satu sel. "
-    "Hapus atau lengkapi tanda kutip itu, lalu unggah lagi."
+    "Hapus atau lengkapi tanda kutip itu. Kalau kutipnya sudah lengkap, hapus baris baru di dalam sel. "
+    "Lalu unggah lagi."
 )
 XLSX_TOO_BIG_MSG = (
     "Isi berkas XLSX terlalu besar setelah dibuka. "
@@ -457,6 +462,8 @@ def parse_delimited(raw: bytes) -> ParsedDataset:
             for row in reader:
                 if row == end_mark:
                     return
+                if not any(cell.strip() for cell in row):
+                    continue  # above the header it would be taken for the header
                 is_header, separators = not separators, separators or len(row) - 1
                 # Two unclosed quotes close each other: the cell between them holds whole rows. A long
                 # question used as a column name looks the same but is quoted properly. Among respondents
@@ -481,7 +488,7 @@ class _XlsxGauge:
     """
 
     def __init__(self) -> None:
-        self.depth = self.records = self.fed = self.freed = self.opened_at = 0
+        self.depth = self.records = self.fed = self.freed = self.opened_at = self.row_attributes = 0
         self.is_empty = False
         self.chunk = b""
         self.root = ""
@@ -504,6 +511,10 @@ class _XlsxGauge:
         self.depth += 1
         if (name, self.depth) == self.record:
             self.opened_at, self.is_empty = self.parser.CurrentByteIndex, True
+            if attributes.keys() - {"r", "spans"}:
+                self.row_attributes += sum(64 + len(value) for value in attributes.values())
+                if self.row_attributes > XLSX_MAX_ROW_ATTRIBUTES:
+                    self._refuse()
             return
         self.is_empty = False
         if name == XLSX_CELL:
@@ -517,7 +528,7 @@ class _XlsxGauge:
             self.recalculates = attributes.get("fullCalcOnLoad") in ("1", "true")
 
     def _text(self, text: str) -> None:
-        self.result = text  # the last piece is enough to tell a result from none
+        self.result = (self.result + text)[:20]  # enough to tell a result from none or 0
 
     def _end(self, name: str) -> None:
         if name == XLSX_VALUE:
@@ -525,7 +536,7 @@ class _XlsxGauge:
         elif name == XLSX_CELL and self.result is not None:
             # A formula that yields an empty text is stored as t="str".
             self.lacks_result = self.lacks_result or not (self.result or self.cell_type == "str")
-            self.has_result = self.has_result or self.result not in ("", "0")
+            self.has_result = self.has_result or bool(self.result.strip("0."))
             self.result = None
         if (name, self.depth) == self.record:
             self.records += 1
@@ -548,6 +559,8 @@ class _XlsxGauge:
         self.chunk = chunk
         self.fed += len(chunk)
         self.parser.Parse(chunk)
+        if len(self.parser.intern) > XLSX_MAX_NAMES:
+            self._refuse()
         # Not the parser's own position: it holds back an unfinished token and stays behind.
         self._check(self.fed)
 
@@ -631,14 +644,16 @@ def parse_xlsx(raw: bytes) -> ParsedDataset:
 
             # Not reader.read(): it opens every sheet, so a chart on its own tab would need its drawing,
             # and a part listed many times would be parsed as often while it was measured once.
-            allow(f"{XLSX_NS}}}sst")
+            allow(None)
             reader.read_manifest()
+            allow(f"{XLSX_NS}}}sst")
             reader.read_strings()
             allow(None)
             reader.read_workbook()
             apply_stylesheet(archive, reader.wb)
+            sheets = list(reader.parser.find_sheets())  # reads the workbook's relationships
             allow(f"{XLSX_NS}}}worksheet")
-            for sheet, rel in reader.parser.find_sheets():
+            for sheet, rel in sheets:
                 if rel.Type.endswith("/worksheet"):
                     if rel.target in uncalculated:
                         raise _StorageError(XLSX_FORMULA_MSG)

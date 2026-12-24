@@ -95,6 +95,41 @@ def test_results_supplied_by_the_program_are_read_although_it_asks_for_a_recalcu
     assert parse_xlsx(raw).rows == [["1", "0"]]
 
 
+def _all_formulas(value: bytes) -> bytes:
+    """One respondent whose only formula has this result, in a workbook that asks for a recalculation."""
+    return _xlsx(
+        [["id", "I1", "I2"], ["P1", 1, 0]],
+        lambda xml: re.sub(rb'<c r="B2".*?</c>', b'<c r="B2"><f>1</f><v>%s</v></c>' % value, xml),
+    )
+
+
+def test_zero_written_with_decimals_is_still_nobody_calculated():
+    with pytest.raises(StorageError, match="belum dihitung"):
+        parse_xlsx(_all_formulas(b"0.0"))
+
+
+@pytest.mark.parametrize("value", ["10", "0.5"])
+def test_result_split_between_two_chunks_is_read_whole(monkeypatch, value):
+    """The parser hands "10" over as "1" and "0" when a chunk ends between them."""
+    whole = b"<v>" + value.encode()
+    real = parsers._XlsxGauge.feed
+
+    def split(self, chunk):
+        head, mark, tail = chunk.partition(whole)
+        for piece in (head + mark[:4], mark[4:] + tail) if mark else (chunk,):
+            real(self, piece)
+
+    monkeypatch.setattr(parsers._XlsxGauge, "feed", split)
+    assert parse_xlsx(_all_formulas(value.encode())).rows == [[value, "0"]]
+
+
+def test_text_formula_does_not_excuse_the_next_cell():
+    cells = b'<c r="B2" t="str"><f>""</f><v></v></c><c r="C2"><f>1</f></c>'
+    raw = _edit(_formula(cells), "xl/worksheets/sheet1.xml", lambda xml: re.sub(rb'<c r="C2" t="n">.*?</c>', b"", xml))
+    with pytest.raises(StorageError, match="belum dihitung"):
+        parse_xlsx(raw)
+
+
 def test_a_date_is_read_as_a_date():
     assert parse_xlsx(_xlsx([["id", "I1"], ["P1", date(2024, 1, 2)]])).rows == [["2024-01-02 00:00:00"]]
 
@@ -123,6 +158,26 @@ def test_stray_quotes_that_happen_to_match_do_not_lose_respondents():
     """This is a valid CSV with one respondent called "Budi,1,0 / Siti,1,1 / Ani"."""
     with pytest.raises(StorageError, match="tidak ditutup"):
         parse_delimited(b'id,I1,I2\n"Budi,1,0\nSiti,1,1\nAni",0,1\nTono,0,0\n')
+
+
+@pytest.mark.parametrize("above", [b"\r\n", b",,\r\n"], ids=["empty line", "empty cells"])
+@pytest.mark.parametrize(
+    "table, names, items",
+    [
+        (b'Nama,B1,B2\r\n"Budi\nSMAN 1",A,B\r\n', ["Budi\nSMAN 1"], ["B1", "B2"]),
+        (b'Nama,"Pilih a, b,\natau c",B2\r\nBudi,A,B\r\n', ["Budi"], ["Pilih a, b,\natau c", "B2"]),
+    ],
+    ids=["name on two lines", "long question"],
+)
+def test_empty_line_above_the_header_is_not_the_header(above, table, names, items):
+    parsed = parse_delimited(above + table)
+    assert (parsed.person_labels, parsed.item_labels, parsed.rows) == (names, items, [["A", "B"]])
+
+
+def test_refused_answer_with_line_breaks_says_what_to_remove():
+    """Properly quoted, but indistinguishable from two stray quotes: the message must fit both."""
+    with pytest.raises(StorageError, match="baris baru di dalam sel"):
+        parse_delimited(b'Nama,B1,B2\nBudi,A,"karena apel, jeruk,\nmangga"\n')
 
 
 def test_open_quotes_in_the_header_are_refused():
@@ -173,14 +228,22 @@ def _dressed_up(part: str, root: bytes, record: bytes) -> bytes:
 
 
 @pytest.mark.parametrize(
-    "part, root, record", [("xl/workbook.xml", b"worksheet", b"row"), ("xl/worksheets/sheet1.xml", b"sst", b"si")]
+    "part, root, record",
+    [
+        ("xl/workbook.xml", b"worksheet", b"row"),
+        ("xl/workbook.xml", b"sst", b"si"),
+        ("xl/worksheets/sheet1.xml", b"sst", b"si"),
+        ("[Content_Types].xml", b"sst", b"si"),
+        ("xl/_rels/workbook.xml.rels", b"worksheet", b"row"),
+    ],
 )
 def test_a_part_dressed_up_as_another_kind_is_not_opened(monkeypatch, part, root, record):
     """Only the sheet reader frees rows, so a workbook part measured as rows would all stay in memory."""
     monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
     with pytest.raises(ValueError, match="tidak dapat dibaca") as refusal:
         parse_xlsx(_dressed_up(part, root, record))
-    assert isinstance(refusal.value.__cause__, KeyError)  # never opened, rather than opened and not understood
+    # Never opened, rather than opened and not understood.
+    assert isinstance(refusal.value.__cause__, KeyError) and f"'{part}'" in str(refusal.value.__cause__)
 
 
 def test_styles_dressed_up_as_a_sheet_are_not_opened(monkeypatch):
@@ -189,6 +252,24 @@ def test_styles_dressed_up_as_a_sheet_are_not_opened(monkeypatch):
     monkeypatch.setattr(parsers, "apply_stylesheet", lambda a, wb: seen.append("xl/styles.xml" in a.NameToInfo) or real(a, wb))
     assert parse_xlsx(_dressed_up("xl/styles.xml", b"worksheet", b"row")).rows == [["1"]]
     assert seen == [False]
+
+
+def test_attributes_openpyxl_keeps_of_every_row_add_up(monkeypatch):
+    monkeypatch.setattr(parsers, "XLSX_MAX_ROW_ATTRIBUTES", 20_000)
+
+    def with_rows(row: bytes) -> bytes:
+        return _xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", row * 1_000 + b"</sheetData>"))
+
+    assert parse_xlsx(with_rows(b'<row spans="1:2"/>')).rows == [["1"]]  # these two it does not keep
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(with_rows(b'<row ht="15"/>'))
+
+
+def test_too_many_different_names_are_refused():
+    """The parser remembers every name it has seen, also those in rows already freed."""
+    rows = b"".join(b"<row><c a%d=''/></row>" % i for i in range(parsers.XLSX_MAX_NAMES + 1))
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", rows + b"</sheetData>")))
 
 
 def test_too_many_records_are_refused(monkeypatch):
