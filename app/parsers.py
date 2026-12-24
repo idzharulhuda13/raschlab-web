@@ -11,6 +11,7 @@ import csv
 import io
 import re
 import zipfile
+from xml.parsers import expat
 from typing import Any, Iterable, NamedTuple
 import openpyxl
 
@@ -131,6 +132,22 @@ KEY_ROW_LABELS: frozenset[str] = frozenset(
     }
 )
 
+# A first cell naming a summary row under the matrix. Counted as a respondent it would shift every measure.
+TOTAL_ROW_LABELS: frozenset[str] = frozenset(
+    {
+        "jumlah",
+        "total",
+        "jumlah_benar",
+        "total_benar",
+        "jumlah_skor",
+        "total_skor",
+        "rata_rata",
+        "rerata",
+        "mean",
+        "average",
+    }
+)
+
 # An item column whose values are this many distinct tokens, and mostly unique per
 # row, is an identity column that was not recognised by PERSON_LABEL_HEADERS.
 MAX_DISTINCT_TOKENS_PER_ITEM: int = 64
@@ -145,9 +162,16 @@ XLSX_MAX_ROWS: int = 1_048_576
 XLSX_MAX_STRETCH: int = 3 * 1024 * 1024
 XLSX_MAX_UNPACKED: int = 256 * 1024 * 1024
 XLSX_MAX_RECORDS: int = XLSX_MAX_ROWS
-XLSX_RECORD_END = re.compile(rb"</(?:\w{1,20}:)?(?:row|si)>")
+# openpyxl pads each row to its rightmost cell: one stray cell in column XFD costs 16,384 cells.
+XLSX_MAX_PADDED_CELLS: int = 20_000_000
+XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+# The one element openpyxl frees while reading, per root element, and how deep it sits.
+XLSX_RECORDS: dict[str, tuple[str, int]] = {
+    f"{XLSX_NS} worksheet": (f"{XLSX_NS} row", 3),
+    f"{XLSX_NS} sst": (f"{XLSX_NS} si", 2),
+}
 # Parts openpyxl never opens in read-only mode; a logo or a pivot cache may be legitimately large.
-XLSX_UNREAD_PARTS: tuple[str, ...] = ("xl/media/", "xl/embeddings/", "xl/pivotCache/")
+XLSX_UNREAD_PARTS: tuple[str, ...] = ("xl/media/", "xl/embeddings/", "xl/pivotCache/", "xl/calcChain.xml")
 
 
 def _cells_over_limit(total_cells: int) -> str:
@@ -256,6 +280,15 @@ WIDE_ROW_MSG = (
     "Beri judul pada setiap kolom, hapus baris lain di atas baris judul, dan apit nama yang memuat "
     "pemisah kolom dengan tanda kutip."
 )
+KEY_ROW_GAP_MSG = (
+    "Baris kunci jawaban kosong pada kolom '{label}'. Isi kuncinya, "
+    "atau hapus kolom itu bila bukan butir (misalnya kolom skor)."
+)
+TOTAL_ROW_MSG = "Baris '{label}' (baris ke-{row}) berisi ringkasan, bukan peserta. Hapus baris itu, lalu unggah lagi."
+OPEN_QUOTE_MSG = (
+    "Ada tanda kutip (\") yang tidak ditutup, jadi beberapa baris terbaca sebagai satu sel. "
+    "Hapus atau lengkapi tanda kutip itu, lalu unggah lagi."
+)
 XLSX_TOO_BIG_MSG = (
     "Isi berkas XLSX terlalu besar setelah dibuka. "
     "Salin tabel respon ke berkas baru, atau simpan sebagai CSV, lalu unggah lagi."
@@ -271,7 +304,7 @@ def _reject_too_many_items(n_items: int) -> None:
 def _decode(raw: bytes) -> str:
     """UTF-8 first, then the Windows code page Excel uses for a plain "CSV" save."""
     try:
-        return raw.decode("utf-8-sig")
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("cp1252", errors="replace")
     if "\x00" in text:
@@ -314,7 +347,7 @@ def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedData
     has_person_col, item_labels = False, []
     person_labels, rows = [], []
     answer_key: list[str] | None = None
-    total_cells, line_no = 0, 0
+    total_cells, line_no, margin = 0, 0, 0
 
     for cells in cell_rows:
         if not any(cells):
@@ -325,6 +358,11 @@ def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedData
             header = list(cells)
             while not header[-1]:
                 header.pop()
+            # Untitled columns before a recognised identity column (a table starting in column B, a
+            # pandas index) are margin, not items.
+            blanks = next(i for i, cell in enumerate(header) if cell)
+            if blanks and _normalize_header(header[blanks]) in PERSON_LABEL_HEADERS:
+                margin, header = blanks, header[blanks:]
             # A blank corner above the names (pandas index, Excel) is an identity column without a title.
             blank_corner = not header[0] and not all(_looks_like_data(c) for c in header)
             has_person_col = blank_corner or _normalize_header(header[0]) in PERSON_LABEL_HEADERS
@@ -334,6 +372,7 @@ def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedData
             _reject_duplicate_columns(item_labels)
             continue
 
+        cells = cells[margin:]
         if any(cells[len(header) :]):
             raise _StorageError(WIDE_ROW_MSG.format(row=line_no))
 
@@ -344,22 +383,23 @@ def _build_table(cell_rows: Iterable[list[str]], n_lines: int = 0) -> ParsedData
 
         # A row whose first cell names the answer key, with every item filled, is the
         # key row of the export: it is the key, never a respondent.
-        if (
-            answer_key is None
-            and has_person_col
-            and _normalize_header(cells[0]) in KEY_ROW_LABELS
-            and item_cells
-            and all(item_cells)
-        ):
-            answer_key = item_cells
-            continue
+        label = _normalize_header(cells[0]) if has_person_col and cells else ""
+        if answer_key is None and label in KEY_ROW_LABELS and item_cells:
+            if all(item_cells):
+                answer_key = item_cells
+                continue
+            if not rows and 2 * sum(map(bool, item_cells)) > n_items:
+                # Mostly filled and first under the header: a key with a gap, not a person of that name.
+                raise _StorageError(KEY_ROW_GAP_MSG.format(label=item_labels[item_cells.index("")]))
+        if label in TOTAL_ROW_LABELS:
+            raise _StorageError(TOTAL_ROW_MSG.format(label=cells[0], row=line_no))
 
         total_cells += n_items
         if total_cells > _MAX_CELLS:
             # Report the whole file, not the partial count at the moment the cap tripped.
             raise _StorageError(_cells_over_limit(max(total_cells, (n_lines - 1) * n_items)))
 
-        person_labels.append((cells[0] if has_person_col else "") or f"P{len(rows) + 1:04d}")
+        person_labels.append((cells[0] if has_person_col and cells else "") or f"P{len(rows) + 1:04d}")
         rows.append(item_cells)
 
     return ParsedDataset(person_labels=person_labels, item_labels=item_labels, rows=rows, key=answer_key)
@@ -378,8 +418,59 @@ def parse_delimited(raw: bytes) -> ParsedDataset:
     if not non_empty:
         return ParsedDataset(person_labels=[], item_labels=[], rows=[])
 
-    reader = csv.reader(lines, delimiter=_sniff_delimiter(non_empty[:10]))
-    return _build_table(([c.strip() for c in row] for row in reader), n_lines=len(non_empty))
+    # An unclosed quote swallows everything to the end of the file, this last line included.
+    end_mark = ["\x00"]
+    reader = csv.reader((line + "\n" for line in lines + end_mark), delimiter=_sniff_delimiter(non_empty[:10]))
+
+    def cell_rows() -> Iterable[list[str]]:
+        for row in reader:
+            if row == end_mark:
+                return
+            yield [c.strip() for c in row]
+        raise _StorageError(OPEN_QUOTE_MSG)
+
+    return _build_table(cell_rows(), n_lines=len(non_empty))
+
+
+class _XlsxGauge:
+    """Measure how much XML openpyxl would hold at once, with the same parser it uses.
+
+    Counting closing tags as text is not enough: a comment, a nested row or a foreign namespace all
+    look like the end of a record while the real row keeps growing.
+    """
+
+    def __init__(self, unread: bool) -> None:
+        self.unread, self.depth, self.records, self.freed_at = unread, 0, 0, 0
+        self.record: tuple[str, int] | None = None
+        self.parser = expat.ParserCreate(namespace_separator=" ")
+        self.parser.StartElementHandler = self._start
+        self.parser.EndElementHandler = self._end
+        self.parser.StartDoctypeDeclHandler = self._refuse  # no writer emits one, and entities expand
+
+    def _refuse(self, *_: Any) -> None:
+        raise _StorageError(XLSX_TOO_BIG_MSG)
+
+    def _start(self, name: str, _: Any) -> None:
+        if not self.depth:
+            self.record = XLSX_RECORDS.get(name)
+            if self.record and self.unread:
+                self._refuse()
+        self.depth += 1
+
+    def _end(self, name: str) -> None:
+        if (name, self.depth) == self.record:
+            self.records += 1
+            self._check()
+            self.freed_at = self.parser.CurrentByteIndex
+        self.depth -= 1
+
+    def _check(self) -> None:
+        if not self.unread and self.parser.CurrentByteIndex - self.freed_at > XLSX_MAX_STRETCH:
+            self._refuse()
+
+    def feed(self, chunk: bytes) -> None:
+        self.parser.Parse(chunk)
+        self._check()
 
 
 def _reject_xlsx_bomb(raw: bytes) -> None:
@@ -387,32 +478,40 @@ def _reject_xlsx_bomb(raw: bytes) -> None:
     unpacked = records = 0
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         for info in archive.infolist():
-            if info.filename.startswith(XLSX_UNREAD_PARTS):
-                continue
-            stretch, tail = 0, b""  # bytes since the last closing tag, and the undecided end of the window
+            gauge = _XlsxGauge(info.filename.startswith(XLSX_UNREAD_PARTS))
+            is_xml = True
             with archive.open(info) as part:
                 while chunk := part.read(1024 * 1024):
                     unpacked += len(chunk)
-                    window, last = tail + chunk, 0
-                    for match in XLSX_RECORD_END.finditer(window):
-                        records, last = records + 1, match.end()
-                    stretch = len(window) - last if last else stretch + len(chunk)
-                    tail = window[max(last, len(window) - 32) :]
-                    if (
-                        stretch > XLSX_MAX_STRETCH
-                        or unpacked > XLSX_MAX_UNPACKED
-                        or records > XLSX_MAX_RECORDS
-                    ):
+                    if is_xml:
+                        try:
+                            gauge.feed(chunk)
+                        except expat.ExpatError:
+                            is_xml = False  # an image, or XML openpyxl will stop at in the same place
+                    if unpacked > XLSX_MAX_UNPACKED or records + gauge.records > XLSX_MAX_RECORDS:
                         raise _StorageError(XLSX_TOO_BIG_MSG)
+            records += gauge.records
 
 
 def _xlsx_rows(ws: Any) -> Iterable[list[str]]:
     # The declared <dimension> is only a hint, and some exporters write "A1" for the whole sheet.
     ws.reset_dimensions()
+    padded = 0
+    # One stored text can fill many cells; stripping it per cell would copy it each time.
+    stripped: dict[str, str] = {}
     for idx, row in enumerate(ws.iter_rows(values_only=True)):
-        if idx >= XLSX_MAX_ROWS:
+        padded += len(row)
+        if idx >= XLSX_MAX_ROWS or padded > XLSX_MAX_PADDED_CELLS:
             raise _StorageError(XLSX_TOO_BIG_MSG)
-        yield [_format_cell(v) for v in row]
+        cells = []
+        for value in row:
+            if isinstance(value, str):
+                if value not in stripped:
+                    stripped[value] = value.strip()
+                cells.append(stripped[value])
+            else:
+                cells.append(_format_cell(value))
+        yield cells
 
 
 def parse_xlsx(raw: bytes) -> ParsedDataset:

@@ -4,6 +4,8 @@ import gzip
 import html
 import io
 import json
+import re
+import tracemalloc
 import zipfile
 
 import openpyxl
@@ -15,7 +17,7 @@ import app.parsers as parsers
 from app.analysis import AnalysisError, build_matrix_gzip, effective_person_labels
 from app.db import SessionLocal
 from app.ingest import _suggest_token, _user_datasets
-from app.models import Dataset
+from app.models import Analysis, Dataset
 from app.parsers import parse_control, parse_delimited, parse_prn, parse_xlsx
 from app.storage import StorageError
 from tests.test_ingest_routes import _create_authenticated_user
@@ -312,9 +314,9 @@ def test_staged_upload_that_now_parses_differently_is_refused(client: TestClient
 
 @pytest.mark.parametrize(
     "token, expected",
-    [("1.0", "correct"), ("1,0", "correct"), ("0,0", "incorrect"), ("0.00", "incorrect"), ("0,5", "missing"), ("10", "missing")],
+    [("1.0", "correct"), ("1,0", "correct"), ("0,0", "incorrect"), ("0.00", "incorrect"), ("0,5", ""), ("10", ""), ("C", ""), ("NA", "missing"), ("", "missing")],
 )
-def test_decimal_spelling_of_a_score_is_suggested_like_the_integer(token, expected):
+def test_a_token_is_only_suggested_when_its_meaning_is_known(token, expected):
     assert _suggest_token(token) == expected
 
 
@@ -322,12 +324,13 @@ def test_decimal_spelling_of_a_score_is_suggested_like_the_integer(token, expect
 
 
 def test_xlsx_row_with_endless_cells_is_refused(monkeypatch):
-    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 10_000, raising=False)
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000, raising=False)
     raw = _xlsx(
         [["id", "I1"], ["P1", 1]],
-        lambda xml: xml.replace(b"</sheetData>", b"<row>" + b"<c/>" * 5_000 + b"</row></sheetData>"),
+        lambda xml: xml.replace(b"</sheetData>", b"<row>" + b"<c/>" * 10_000 + b"</row></sheetData>"),
     )
     assert len(raw) < 10_000
+    assert parse_xlsx(_xlsx([["id", "I1"], ["P1", 1]])).rows == [["1"]]  # the limit itself lets a normal file through
     with pytest.raises(StorageError, match="XLSX"):
         parse_xlsx(raw)
 
@@ -397,3 +400,178 @@ def test_library_error_text_never_reaches_the_page(client: TestClient, name, dat
     for leak in ("codec", "could not convert", "invalid literal"):
         assert leak not in text
     assert "Simpan ulang" in text
+
+
+# --- second reader -----------------------------------------------------------------------
+
+
+def _page_form(client: TestClient, dataset_id: int) -> dict:
+    """What the browser submits when the user touches nothing."""
+    page = client.get(f"/datasets/{dataset_id}").text
+    form = {n: html.unescape(v) for n, v in re.findall(r'name="(t\d+|key)" value="([^"]*)"', page)}
+    for name, options in re.findall(r'<select name="(m\d+)".*?>(.*?)</select>', page, re.S):
+        form[name] = re.search(r'value="([^"]*)"\s+selected', options)[1]
+    return form
+
+
+def _staged(client: TestClient, raw: bytes, labels: list[str], n_persons: int, status: str, **mapping) -> int:
+    """A dataset stored by an older reader."""
+    user_id = _create_authenticated_user(client)
+    with SessionLocal() as db:
+        row = Dataset(
+            user_id=user_id, filename="lama.csv", kind="delimited", format="csv", status=status,
+            n_persons=n_persons, n_items=len(labels), item_labels_json=json.dumps(labels),
+            mapping_json=json.dumps(mapping), raw_gzip=gzip.compress(raw), raw_bytes=len(raw), created_at=1,
+            summary_json=json.dumps({"distinct_tokens": {"1": 2, "0": 1}, "missing_per_item": [0] * len(labels)}),
+        )
+        db.add(row)
+        db.commit()
+        return row.id
+
+
+def test_typed_key_scores_every_letter_without_touching_the_table(client: TestClient):
+    _create_authenticated_user(client)
+    dataset_id = _upload_ok(client, "d.csv", b"id,I1,I2\nP1,A,C\nP2,D,B\nP3,C,D\n")
+    page = client.get(f"/datasets/{dataset_id}").text
+    assert not re.search(r"<select[^>]*required", page)  # the browser would block the typed key
+    form = {**_page_form(client, dataset_id), "key": "CD"}
+    assert _commit(client, dataset_id, **form).status_code == 303
+    assert _container(_dataset(dataset_id).matrix_gzip)["prn"].splitlines() == ["P1AC", "P2DB", "P3CD"]
+
+
+@pytest.mark.parametrize(
+    "con, data, key_line",
+    [
+        (b"KEY1=ab\nMISSCORE=d", b"id,I1,I2\nP1,a,b\nP2,A,b\nP3,d,a\nP4,b,b\n", "KEY1 = AB\n"),
+        (b"KEY1=AB", b"id,I1,I2\nP1,A,C\nP2,C,A\nP3,A,A\n", "KEY1 = AB\n"),
+    ],
+    ids=["mixed letter case", "right answer nobody chose"],
+)
+def test_key_from_a_control_file_without_codes_can_be_analysed(client: TestClient, tmp_path, con, data, key_line):
+    from app.analysis import write_inputs
+
+    _create_authenticated_user(client)
+    dataset_id = _upload_ok(client, "d.csv", data, b"&INST\nNI=2\n" + con + b"\n&END\n")
+    assert _commit(client, dataset_id, **_page_form(client, dataset_id)).status_code == 303
+    row = _dataset(dataset_id)
+    con_path, _ = write_inputs(tmp_path, row, row.matrix_gzip)
+    with open(con_path, encoding="utf-8") as f:
+        written = f.read()
+    assert key_line in written
+    assert ("MISSCORE = D\n" in written) == (b"MISSCORE" in con)
+    client.post(f"/datasets/{dataset_id}/analyze", follow_redirects=False)
+    with SessionLocal() as db:
+        run = db.query(Analysis).one()
+        assert (run.status, run.error) == ("done", None)
+
+
+def test_staged_file_the_new_reader_refuses_is_explained_not_a_500(client: TestClient):
+    dataset_id = _staged(client, b"id,I1,I2\nBudi, S.Pd,1,0\nAni,1,0\n", ["I1", "I2"], 2, "staged")
+    resp = _commit(client, dataset_id, t0="1", m0="correct", t1="0", m1="incorrect")
+    assert resp.status_code == 422
+    assert "Baris ke-2" in resp.text
+
+
+def test_old_ready_dataset_is_not_rebuilt_with_shifted_answers(client: TestClient):
+    from app.analysis import ensure_matrix
+
+    dataset_id = _staged(
+        client, b"Nama Siswa,I1,I2\nBudi,1,0\nAni,1,0\n", ["Nama Siswa", "I1", "I2"], 2, "ready",
+        **{"1": "correct", "0": "incorrect", "Budi": "missing", "Ani": "missing"},
+    )
+    with SessionLocal() as db, pytest.raises(AnalysisError, match="unggah ulang"):
+        ensure_matrix(db, db.get(Dataset, dataset_id))
+
+
+def test_old_ready_dataset_the_new_reader_refuses_is_explained_not_a_500(client: TestClient):
+    dataset_id = _staged(
+        client, b"id,I1,I2\nBudi, S.Pd,1,0\nAni,1,0\n", ["I1", "I2"], 2, "ready", **{"1": "correct", "0": "incorrect"}
+    )
+    resp = client.post(f"/datasets/{dataset_id}/analyze", follow_redirects=False)
+    assert resp.status_code == 422
+    assert "Baris ke-2" in resp.text
+
+
+def test_key_row_with_a_gap_is_refused_not_a_respondent():
+    with pytest.raises(StorageError, match="kosong pada kolom 'Skor'"):
+        parse_delimited(b"id,I1,I2,Skor\nkunci,A,B,\nP1,A,C,1\n")
+
+
+@pytest.mark.parametrize("label", ["Jumlah", "TOTAL", "Rata-rata"])
+def test_summary_row_is_refused_not_a_respondent(label):
+    with pytest.raises(StorageError, match="ringkasan, bukan peserta"):
+        parse_delimited(f"id,I1,I2\nP1,1,1\nP2,1,0\n{label},2,1\n".encode())
+
+
+def test_table_starting_in_column_b_keeps_its_identity_column():
+    parsed = parse_xlsx(_xlsx([[], [None, "id", "I1"], [None, "S1", "A"], [None, "S2", "B"]]))
+    assert (parsed.person_labels, parsed.item_labels) == (["S1", "S2"], ["I1"])
+    assert parsed.rows == [["A"], ["B"]]
+
+
+def test_unclosed_quote_is_refused_instead_of_swallowing_respondents():
+    with pytest.raises(StorageError, match="tidak ditutup"):
+        parse_delimited(b'id,I1,I2\nP1,A,B\n"P2,A,C\nP3,B,A\nP4,B,A\n')
+
+
+def test_quoted_name_with_a_line_break_is_still_read():
+    parsed = parse_delimited(b'id,I1\n"Budi\nS",A\n"Ani ""An""",B\n"Cici" S,A')
+    assert parsed.person_labels == ["Budi\nS", 'Ani "An"', "Cici S"]
+
+
+LONG = b"<c/>" * 4_000
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [b"<!--</row>-->", b"<![CDATA[</row>]]>", b"<?x </row>?>", b"<si></si>", b"<row></row>", b'<q:row xmlns:q="x"></q:row>'],
+)
+def test_xlsx_long_row_cannot_be_hidden_by_a_false_end(monkeypatch, gap):
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
+    row = b"<row>" + (LONG + gap) * 10 + b"</row></sheetData>"
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_xlsx([["id", "I1"], ["P1", 1]], lambda xml: xml.replace(b"</sheetData>", row)))
+
+
+def test_xlsx_with_a_document_type_is_refused():
+    raw = _xlsx([["id", "I1"], ["P1", 1]], lambda xml: b'<!DOCTYPE a [<!ENTITY b "c">]>' + xml)
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(raw)
+
+
+def _with_part(raw: bytes, name: str, data: bytes) -> bytes:
+    buf = io.BytesIO(raw)
+    with zipfile.ZipFile(buf, "a", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_xlsx_sheet_in_a_folder_that_is_not_measured_is_refused():
+    sheet = f'<worksheet xmlns="{parsers.XLSX_NS}"><sheetData/></worksheet>'.encode()
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_with_part(_xlsx([["id", "I1"], ["P1", 1]]), "xl/media/sheet1.xml", sheet))
+
+
+@pytest.mark.parametrize("name", ["xl/calcChain.xml", "xl/media/logo.png"])
+def test_xlsx_large_part_that_is_never_opened_is_accepted(monkeypatch, name):
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
+    part = b"<calcChain>" + b'<c r="B2"/>' * 5_000 + b"</calcChain>" if name.endswith("xml") else b"\x89PNG" * 50_000
+    assert parse_xlsx(_with_part(_xlsx([["id", "I1"], ["P1", 1]]), name, part)).rows == [["1"]]
+
+
+def test_xlsx_cells_far_to_the_right_are_capped(monkeypatch):
+    monkeypatch.setattr(parsers, "XLSX_MAX_PADDED_CELLS", 100_000, raising=False)
+    far = b'<row><c r="XFD1"/></row>' * 20 + b"</sheetData>"
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(_xlsx([["id", "I1"], ["P1", 1]], lambda xml: xml.replace(b"</sheetData>", far)))
+
+
+def test_xlsx_shared_text_is_not_copied_for_every_cell():
+    raw = _xlsx([["id", "I1"]] + [["n" * 30_000 + " ", 1]] * 300)
+    tracemalloc.start()
+    try:
+        labels = parse_xlsx(raw).person_labels
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(labels) == 300 and peak < 7_000_000

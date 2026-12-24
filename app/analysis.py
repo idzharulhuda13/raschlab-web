@@ -37,7 +37,7 @@ from app.parsers import (
     parse_xlsx,
 )
 from app.security import now_epoch
-from app.storage import decompress
+from app.storage import decompress, StorageError
 from raschlab.cli import run_analyze
 
 logger = logging.getLogger("app.analysis")
@@ -298,6 +298,10 @@ def validate_control_directives(control: dict, n_items: int, container_codes: st
             )
 
     key = honoured.get("KEY1")
+    if key is not None and "CODES" not in honoured:
+        # Without CODES the alphabet is only what the respondents used, and a right answer nobody
+        # chose is a hard item, not a wrong key.
+        codes += "".join(sorted(set(key) - set(codes)))
     if key is not None:
         if len(key) != n_items:
             raise AnalysisError(
@@ -724,6 +728,16 @@ def write_inputs(
     return os.path.abspath(con_path), os.path.abspath(data_path)
 
 
+def reject_changed_reading(dataset: Dataset, parsed: Any) -> None:
+    """Refuse a file the current reader splits differently from the columns stored at upload."""
+    stored = json.loads(dataset.item_labels_json) if dataset.item_labels_json else parsed.item_labels
+    if stored != parsed.item_labels or len(parsed.rows) != dataset.n_persons:
+        raise AnalysisError(
+            "Pembaca berkas sudah diperbarui sejak berkas ini diunggah. "
+            "Buang berkas ini, lalu unggah ulang."
+        )
+
+
 def ensure_matrix(db: Session, dataset: Dataset) -> bytes:
     """Return precomputed matrix_gzip or lazily backfill legacy pre-F3 datasets."""
     if dataset.matrix_gzip is not None and len(dataset.matrix_gzip) > 0:
@@ -734,7 +748,11 @@ def ensure_matrix(db: Session, dataset: Dataset) -> bytes:
     mapping = json.loads(dataset.mapping_json) if dataset.mapping_json else {}
 
     if dataset.kind == "delimited":
-        parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
+        try:
+            parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
+        except (StorageError, ValueError) as exc:
+            raise AnalysisError(f"Berkas lama ini tidak bisa dibaca ulang. {exc}") from exc
+        reject_changed_reading(dataset, parsed)
         item_labels = (
             json.loads(dataset.item_labels_json)
             if dataset.item_labels_json
