@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from app.export import router as export_router
 from app.share import PAGE_NOT_FOUND_MSG, router as share_router, share_guard
 from app.public import router as public_router
 from app.ui import initials_for
+
+logger = logging.getLogger(__name__)
 
 APP_VERSION = "0.1.0"
 
@@ -65,6 +68,7 @@ async def number_out_of_range(request: Request, exc: DataError):
     """An id in the address too large for the column (/analyses/99999999999) names no page."""
     if getattr(exc.orig, "sqlstate", None) != "22003":
         raise exc
+    logger.warning("number out of range on %s", request.url.path, exc_info=exc)
     return await http_exception_handler(request, HTTPException(status_code=404, detail=PAGE_NOT_FOUND_MSG))
 
 

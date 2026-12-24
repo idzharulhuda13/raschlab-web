@@ -3,6 +3,7 @@
 import html
 import re
 import zipfile
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 
@@ -77,9 +78,25 @@ def test_calculated_formulas_of_an_excel_file_are_read():
     assert parse_xlsx(_formula(b'<c r="B2" t="str"><f>""</f><v></v></c>')).rows == [["", "0"]]
 
 
-def test_formula_without_a_stored_result_is_refused():
+@pytest.mark.parametrize("cell", [b'<c r="B2"><f>1</f></c>', b'<c r="B2"><f>1</f><v /></c>'], ids=["no v", "empty v"])
+def test_formula_without_a_stored_result_is_refused(cell):
     with pytest.raises(StorageError, match="belum dihitung"):
-        parse_xlsx(_formula(b'<c r="B2"><f>1</f></c>'))
+        parse_xlsx(_formula(cell))
+
+
+def test_results_supplied_by_the_program_are_read_although_it_asks_for_a_recalculation():
+    raw = _xlsx(
+        [["id", "I1", "I2"], ["P1", 1, 0]],
+        lambda xml: re.sub(rb'<c r="B2".*?</c>', b'<c r="B2"><f>1</f><v>1</v></c>', xml).replace(
+            b'<c r="C2" t="n"><v>0</v>', b'<c r="C2"><f>0</f><v>0</v>'
+        ),
+    )
+    assert raw != _xlsx([["id", "I1", "I2"], ["P1", 1, 0]])
+    assert parse_xlsx(raw).rows == [["1", "0"]]
+
+
+def test_a_date_is_read_as_a_date():
+    assert parse_xlsx(_xlsx([["id", "I1"], ["P1", date(2024, 1, 2)]])).rows == [["2024-01-02 00:00:00"]]
 
 
 def test_uncalculated_formulas_on_another_sheet_do_not_matter():
@@ -97,17 +114,20 @@ def test_uncalculated_formulas_on_another_sheet_do_not_matter():
 # --- quotes ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "raw, names",
-    [
-        (b'id,I1,I2\n"Budi, S.Pd, M.Pd\nSMAN 1",1,0\nAni,0,1\n', ["Budi, S.Pd, M.Pd\nSMAN 1", "Ani"]),
-        (b'id,I1,I2\n"Budi, S.Pd\nSMAN 1",1,0\n"Cici" S,0,1\n', ["Budi, S.Pd\nSMAN 1", "Cici S"]),
-    ],
-    ids=["as many commas as the table", "fewer commas, and a loose quote elsewhere"],
-)
-def test_quoted_cell_with_commas_and_a_line_break_is_read(raw, names):
-    parsed = parse_delimited(raw)
-    assert (parsed.person_labels, parsed.rows) == (names, [["1", "0"], ["0", "1"]])
+def test_quoted_name_with_a_line_break_beside_a_loose_quote_is_read():
+    parsed = parse_delimited(b'id,I1,I2\n"Budi, S.Pd\nSMAN 1",1,0\n"Cici" S,0,1\n')
+    assert (parsed.person_labels, parsed.rows) == (["Budi, S.Pd\nSMAN 1", "Cici S"], [["1", "0"], ["0", "1"]])
+
+
+def test_stray_quotes_that_happen_to_match_do_not_lose_respondents():
+    """This is a valid CSV with one respondent called "Budi,1,0 / Siti,1,1 / Ani"."""
+    with pytest.raises(StorageError, match="tidak ditutup"):
+        parse_delimited(b'id,I1,I2\n"Budi,1,0\nSiti,1,1\nAni",0,1\nTono,0,0\n')
+
+
+def test_open_quotes_in_the_header_are_refused():
+    with pytest.raises(StorageError, match="tidak ditutup"):
+        parse_delimited(b'"id,I1,I2\nBudi,1,0\n"Sari,1,0\nTono,0,0\n')
 
 
 def test_two_open_quotes_on_neighbouring_rows_are_refused():
@@ -130,11 +150,45 @@ def test_content_between_rows_adds_up(monkeypatch, filler, row):
         parse_xlsx(raw)
 
 
-@pytest.mark.parametrize("row", [b'<row spans="1:2" ht="15"/>', b"<row><c/></row>", b"<row><c/><c/></row>"], ids=["self-closed", "one cell", "two cells"])
+@pytest.mark.parametrize("row", [b'<row spans="1:2" ht="15"/>', b"<row><c/></row>", b'<row ht="15"></row>'], ids=["self-closed", "one cell", "empty"])
 def test_many_ordinary_rows_do_not_add_up(monkeypatch, row):
     monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
     raw = _xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", row * 50_000 + b"</sheetData>"))
     assert parse_xlsx(raw).rows == [["1"]]
+
+
+def test_little_text_between_many_empty_rows_adds_up(monkeypatch):
+    """The parser reports the end of <row/> after the tag, so nothing may be added for a closing tag."""
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
+    raw = _xlsx(SMALL, lambda xml: xml.replace(b"</sheetData>", b"<row/>abcde" * 10_000 + b"</sheetData>"))
+    with pytest.raises(StorageError, match="terlalu besar"):
+        parse_xlsx(raw)
+
+
+def _dressed_up(part: str, root: bytes, record: bytes) -> bytes:
+    body = b"<%s><a/></%s>" % (record, record) * 5_000
+    if root == b"worksheet":
+        body = b"<sheetData>" + body + b"</sheetData>"
+    return _edit(_xlsx(SMALL), part, lambda _: b'<%s xmlns="%s">%s</%s>' % (root, parsers.XLSX_NS.encode(), body, root))
+
+
+@pytest.mark.parametrize(
+    "part, root, record", [("xl/workbook.xml", b"worksheet", b"row"), ("xl/worksheets/sheet1.xml", b"sst", b"si")]
+)
+def test_a_part_dressed_up_as_another_kind_is_not_opened(monkeypatch, part, root, record):
+    """Only the sheet reader frees rows, so a workbook part measured as rows would all stay in memory."""
+    monkeypatch.setattr(parsers, "XLSX_MAX_STRETCH", 20_000)
+    with pytest.raises(ValueError, match="tidak dapat dibaca") as refusal:
+        parse_xlsx(_dressed_up(part, root, record))
+    assert isinstance(refusal.value.__cause__, KeyError)  # never opened, rather than opened and not understood
+
+
+def test_styles_dressed_up_as_a_sheet_are_not_opened(monkeypatch):
+    seen = []
+    real = parsers.apply_stylesheet
+    monkeypatch.setattr(parsers, "apply_stylesheet", lambda a, wb: seen.append("xl/styles.xml" in a.NameToInfo) or real(a, wb))
+    assert parse_xlsx(_dressed_up("xl/styles.xml", b"worksheet", b"row")).rows == [["1"]]
+    assert seen == [False]
 
 
 def test_too_many_records_are_refused(monkeypatch):
@@ -201,6 +255,23 @@ ID_ROUTES = sorted(
 
 def test_every_route_with_a_number_is_covered():
     assert len(ID_ROUTES) >= 9
+
+
+@pytest.mark.parametrize("sqlstate, status", [("22003", 404), ("22001", 500)])
+def test_only_a_number_out_of_range_becomes_a_404(monkeypatch, client: TestClient, sqlstate, status):
+    """The routes below only reach this handler on Postgres; SQLite has no such limit."""
+    from sqlalchemy.exc import DataError
+
+    _create_authenticated_user(client)
+    orig = Exception("driver")
+    orig.sqlstate = sqlstate
+
+    def fail(*_):
+        raise DataError("select", {}, orig)
+
+    monkeypatch.setattr("app.ingest._user_datasets", fail)
+    quiet = TestClient(fastapi_app, base_url="https://testserver", cookies=client.cookies, raise_server_exceptions=False)
+    assert quiet.get("/datasets", follow_redirects=False).status_code == status
 
 
 @pytest.mark.parametrize("method, path", ID_ROUTES)
