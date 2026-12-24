@@ -164,10 +164,12 @@ XLSX_MAX_ROWS: int = 1_048_576
 XLSX_MAX_STRETCH: int = 3 * 1024 * 1024
 XLSX_MAX_UNPACKED: int = 256 * 1024 * 1024
 XLSX_MAX_RECORDS: int = XLSX_MAX_ROWS
-# Two things outlive a finished row: its attributes other than r and spans (about 64 bytes each beside the
-# text), and every distinct element or attribute name.
-XLSX_MAX_ROW_ATTRIBUTES: int = 128 * 1024 * 1024
+# Two things outlive a finished row: its attributes, unless it has only r, spans and those of other
+# namespaces, and every distinct element or attribute name. The first is bytes of memory, about 350,000 rows
+# with every attribute LibreOffice writes; the largest number of names seen in a real part is 88.
+XLSX_MAX_ROW_ATTRIBUTES: int = 256 * 1024 * 1024
 XLSX_MAX_NAMES: int = 10_000
+XLSX_MAX_NAMES_LENGTH: int = 1_000_000
 # openpyxl pads each row to its rightmost cell: one stray cell in column XFD costs 16,384 cells.
 XLSX_MAX_PADDED_CELLS: int = 20_000_000
 XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -511,8 +513,11 @@ class _XlsxGauge:
         self.depth += 1
         if (name, self.depth) == self.record:
             self.opened_at, self.is_empty = self.parser.CurrentByteIndex, True
-            if attributes.keys() - {"r", "spans"}:
-                self.row_attributes += sum(64 + len(value) for value in attributes.values())
+            if any(key not in ("r", "spans") and "}" not in key for key in attributes):
+                # The dictionary and its place among the rows, then each text (one emoji widens all of it).
+                self.row_attributes += 290 + sum(
+                    64 + len(value) * (1 if value.isascii() else 4) for value in attributes.values()
+                )
                 if self.row_attributes > XLSX_MAX_ROW_ATTRIBUTES:
                     self._refuse()
             return
@@ -559,7 +564,8 @@ class _XlsxGauge:
         self.chunk = chunk
         self.fed += len(chunk)
         self.parser.Parse(chunk)
-        if len(self.parser.intern) > XLSX_MAX_NAMES:
+        names = self.parser.intern
+        if len(names) > XLSX_MAX_NAMES or sum(map(len, names)) > XLSX_MAX_NAMES_LENGTH:
             self._refuse()
         # Not the parser's own position: it holds back an unfinished token and stays behind.
         self._check(self.fed)
@@ -651,9 +657,9 @@ def parse_xlsx(raw: bytes) -> ParsedDataset:
             allow(None)
             reader.read_workbook()
             apply_stylesheet(archive, reader.wb)
-            sheets = list(reader.parser.find_sheets())  # reads the workbook's relationships
+            reader.parser.rels  # read and kept now, find_sheets() would open them among the sheets
             allow(f"{XLSX_NS}}}worksheet")
-            for sheet, rel in sheets:
+            for sheet, rel in reader.parser.find_sheets():
                 if rel.Type.endswith("/worksheet"):
                     if rel.target in uncalculated:
                         raise _StorageError(XLSX_FORMULA_MSG)
