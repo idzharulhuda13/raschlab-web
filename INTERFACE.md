@@ -545,6 +545,12 @@ names below are frozen; the budgets are hard requirements for any future feature
   columns that were not recognised. The upload refuses such a file with a written reason
   instead of building an unrenderable page.
 - `ParsedDataset` gained the optional field `key: list[str] | None`.
+- **Upload audit, round 2 (24 Dec 2026).** CSV and XLSX share one table builder (`_build_table`), so the key
+  row works in both. A blank first header cell above named columns is the identity column. A row with values
+  beyond the header is refused. Text falls back to Windows-1252. `PERSON_LABEL_HEADERS` gained `nama_siswa`,
+  `nama_peserta`, `nama_lengkap`, `nama_murid`, `no.`, and the `no_urut` / `no_absen` / `no._peserta` spellings.
+  For PRN, `NAME1` (default 1) places the label, and `NI`, `ITEM1`, `NAME1`, `NAMLEN` must be integers >= 1.
+  Caps: `MAX_ITEM_COLUMNS = 16384`, and the `XLSX_MAX_*` limits checked before openpyxl opens the file.
 
 ### Scoring (`app/analysis.py`)
 
@@ -554,6 +560,9 @@ names below are frozen; the budgets are hard requirements for any future feature
   path is byte-identical to before (that path emits `KEY1 = "A" * n_items`).
 - `_is_missing_token(token, mapping)` is the single definition of "no response": blank,
   declared `missing` in the mapping, or a default missing token.
+- At commit the submitted `key` field decides, an emptied field included; an edited key replaces `KEY1` from an
+  uploaded `.CON`. Without a key the matrix is re-encoded, so the control directives are dropped. Answers that
+  differ from the key only by letter case are folded to uppercase unless the `.CON` declares `CODES`.
 
 ### Form field and pages (`app/ingest.py`, `app/templates/dataset_detail.html`)
 

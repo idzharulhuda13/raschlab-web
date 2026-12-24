@@ -212,7 +212,7 @@
             <td class="num-col mono">{{ '{:,}'.format(count).replace(',', '.') }}</td>
             <td>
               <label for="token-map-{{ loop.index0 }}" class="sr-only">Klasifikasi token {{ token if token != '' else 'kosong' }}</label>
-              <select name="m{{ loop.index0 }}" id="token-map-{{ loop.index0 }}" class="select-input"{% if not key %} required{% endif %}>
+              <select name="m{{ loop.index0 }}" id="token-map-{{ loop.index0 }}" class="select-input">
                 <option value="" {% if token not in mapping and token not in suggested %}selected{% endif %}>Pilih status…</option>
                 <option value="correct" {% if mapping.get(token) == 'correct' or (token not in mapping and suggested.get(token) == 'correct') %}selected{% endif %}>Benar (1)</option>
                 <option value="incorrect" {% if mapping.get(token) == 'incorrect' or (token not in mapping and suggested.get(token) == 'incorrect') %}selected{% endif %}>Salah (0)</option>
@@ -278,7 +278,7 @@
             {% elif cls == 'missing' %}
             <span class="chip chip--format">Data Hilang</span>
             {% else %}
-            <span class="chip chip--format">{{ cls }}</span>
+            <span class="chip chip--format">Dinilai dengan kunci</span>
             {% endif %}
           </td>
         </tr>

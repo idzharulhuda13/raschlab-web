@@ -34,7 +34,9 @@ dataset_detail.html:
   - error: str | None (Indonesian error message if commit blocked)
 """
 
+import gzip
 import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -42,7 +44,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.auth import _current_user, _gate_closed, templates
 from app.db import get_session
@@ -60,11 +62,13 @@ from app.parsers import (
     parse_xlsx,
     validate_mapping,
 )
-from app.ratelimit import check_limit, client_ip
+from app.ratelimit import check_limit
 from app.analysis import (
     AnalysisError,
+    _is_missing_token,
     build_matrix_gzip,
     latest_done_analysis,
+    reject_changed_reading,
     validate_control_directives,
 )
 from app.security import now_epoch
@@ -127,18 +131,23 @@ def _user_datasets(db: Session, user_id: int) -> list[Dataset]:
     stmt = (
         select(Dataset)
         .where(Dataset.user_id == user_id)
+        # The list shows sizes only; loading every stored file here would cost up to 16 MB per row.
+        .options(defer(Dataset.raw_gzip), defer(Dataset.matrix_gzip), defer(Dataset.summary_json))
         .order_by(Dataset.created_at.desc(), Dataset.id.desc())
     )
     return list(db.execute(stmt).scalars().all())
 
 
 def _suggest_token(token: Any) -> str:
-    s = str(token).strip()
+    # "1,0" and "1.0" are how spreadsheets and pandas spell the scores 1 and 0.
+    s = re.sub(r"^([01])[.,]0+$", r"\1", str(token).strip())
     if s == "1" or s.upper() == "B":
         return "correct"
     if s == "0" or s.upper() == "A":
         return "incorrect"
-    return "missing"
+    # Anything else that is not a blank marker is an answer the user must classify. Preselecting
+    # "missing" would drop those answers, also from a file scored with a typed key.
+    return "missing" if s.lower() in DEFAULT_MISSING_TOKENS else ""
 
 
 def _build_dataset_context(
@@ -187,8 +196,8 @@ def _build_dataset_context(
     suggested: dict[str, str] = {}
     if not key_detected:
         for token, _ in distinct_items:
-            if token not in stored_mapping:
-                suggested[token] = _suggest_token(token)
+            if token not in stored_mapping and (cls := _suggest_token(token)):
+                suggested[token] = cls
 
     if dataset.status == "staged" and key_detected:
         mapping = {k: v for k, v in mapping.items() if k in ("key", "codes", "extra_missing")}
@@ -271,7 +280,7 @@ async def post_datasets(
         return RedirectResponse("/login", 303)
 
     allowed, retry_after = check_limit(
-        "upload:" + client_ip(request) + ":" + str(user.id), 20, 3600
+        "upload:" + str(user.id), 20, 3600
     )
     if not allowed:
         return templates.TemplateResponse(
@@ -497,11 +506,11 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
 
         ctrl = summary.get("control", {})
         existing_mapping = json.loads(dataset.mapping_json) if dataset.mapping_json else {}
-        answer_key = (
-            str(ctrl.get("KEY1", "")).strip()
-            or str(form.get("key", "")).strip()
-            or str(existing_mapping.get("key", "")).strip()
-        )
+        # The field on the page is prefilled from the file, so what it holds at submit is the decision,
+        # an emptied field included.
+        answer_key = str(
+            form["key"] if "key" in form else ctrl.get("KEY1") or existing_mapping.get("key", "")
+        ).strip()
         if answer_key and len(answer_key) != dataset.n_items:
             error_msg = (
                 f"Panjang kunci jawaban ({len(answer_key)}) tidak sama dengan jumlah butir "
@@ -511,6 +520,7 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                 request, user, dataset, error=error_msg, mapping=submitted_mapping
             )
             context["mapping"] = submitted_mapping
+            context["key"] = answer_key
             return templates.TemplateResponse(
                 request=request,
                 name="dataset_detail.html",
@@ -540,6 +550,7 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                 request, user, dataset, error=error_msg, mapping=submitted_mapping
             )
             context["mapping"] = submitted_mapping
+            context["key"] = answer_key
             return templates.TemplateResponse(
                 request=request,
                 name="dataset_detail.html",
@@ -562,6 +573,7 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                 mapping=submitted_mapping,
             )
             context["mapping"] = submitted_mapping
+            context["key"] = answer_key
             return templates.TemplateResponse(
                 request=request,
                 name="dataset_detail.html",
@@ -570,19 +582,38 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
             )
 
         raw_bytes = decompress(dataset.raw_gzip)
-        parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
-        missing_counts = missing_per_item(parsed, mapping=submitted_mapping)
-        summary["missing_per_item"] = missing_counts
-        summary["total_missing"] = sum(missing_counts)
-        summary["all_missing_persons_count"] = count_all_missing_persons(
-            parsed, mapping=submitted_mapping
-        )
 
         try:
-            item_labels = (
-                json.loads(dataset.item_labels_json)
-                if dataset.item_labels_json
-                else parsed.item_labels
+            parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
+            reject_changed_reading(dataset, parsed)
+            item_labels = parsed.item_labels
+
+            final_mapping = submitted_mapping
+            if answer_key:
+                # With a key only "no response" is decided per token; store exactly what the matrix
+                # does, so the counts and the committed page cannot disagree with the analysis.
+                missing_tokens = [t for t in distinct_dict if _is_missing_token(t, submitted_mapping)]
+                ignored = [t for t in missing_tokens if submitted_mapping.get(t) in ("correct", "incorrect")]
+                if ignored:
+                    shown = ", ".join(t or "(string kosong)" for t in ignored)
+                    raise AnalysisError(
+                        f"Token {shown} selalu dibaca sebagai data hilang bila kunci jawaban dipakai, "
+                        "jadi tidak bisa dihitung Benar atau Salah. Pilih Data Hilang untuk token itu."
+                    )
+                final_mapping = dict.fromkeys(missing_tokens, "missing")
+                if ctrl.get("KEY1"):
+                    ctrl = {**ctrl, "KEY1": answer_key}
+                    data_codes = "".join(sorted(t for t in distinct_dict if t not in final_mapping))
+                    validate_control_directives(ctrl, dataset.n_items, data_codes)
+            else:
+                # Without a key the matrix is re-encoded to its own letters, which the control
+                # file's CODES and MISSCORE do not describe.
+                ctrl = {}
+            missing_counts = missing_per_item(parsed, mapping=final_mapping)
+            summary["missing_per_item"] = missing_counts
+            summary["total_missing"] = sum(missing_counts)
+            summary["all_missing_persons_count"] = count_all_missing_persons(
+                parsed, mapping=final_mapping
             )
             matrix_gzip = build_matrix_gzip(
                 kind="delimited",
@@ -590,13 +621,26 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                 item_labels=item_labels,
                 rows=parsed.rows,
                 mapping=submitted_mapping,
+                control=ctrl,
                 key=answer_key or None,
             )
-        except AnalysisError as exc:
+            if "control" in summary:
+                if answer_key and not ctrl.get("CODES"):
+                    # The matrix may have folded letter case; the directives must name the same letters.
+                    stored = json.loads(gzip.decompress(matrix_gzip))
+                    if ctrl.get("KEY1"):
+                        ctrl["KEY1"] = stored["key"]
+                    misscore = str(ctrl.get("MISSCORE") or "")
+                    if misscore and set(misscore.upper()) <= set(stored["codes"] + stored["key"]):
+                        ctrl["MISSCORE"] = misscore.upper()
+                summary["control"] = ctrl
+        except (AnalysisError, StorageError, ValueError) as exc:
+            error_msg = str(exc) if isinstance(exc, AnalysisError) else _format_error(exc)
             context = _build_dataset_context(
-                request, user, dataset, error=str(exc), mapping=submitted_mapping
+                request, user, dataset, error=error_msg, mapping=submitted_mapping
             )
             context["mapping"] = submitted_mapping
+            context["key"] = answer_key
             return templates.TemplateResponse(
                 request=request,
                 name="dataset_detail.html",
@@ -605,14 +649,14 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
             )
 
         if answer_key:
-            submitted_mapping["key"] = answer_key
+            final_mapping["key"] = answer_key
         if "CODES" in ctrl:
-            submitted_mapping["codes"] = str(ctrl["CODES"]).strip()
+            final_mapping["codes"] = str(ctrl["CODES"]).strip()
         elif str(form.get("codes", "")).strip():
-            submitted_mapping["codes"] = str(form.get("codes", "")).strip()
+            final_mapping["codes"] = str(form.get("codes", "")).strip()
         elif existing_mapping.get("codes"):
-            submitted_mapping["codes"] = str(existing_mapping["codes"]).strip()
-        dataset.mapping_json = json.dumps(submitted_mapping)
+            final_mapping["codes"] = str(existing_mapping["codes"]).strip()
+        dataset.mapping_json = json.dumps(final_mapping)
         dataset.summary_json = json.dumps(summary)
         dataset.status = "ready"
         dataset.committed_at = now_epoch()
@@ -643,22 +687,19 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
 
         control["KEY1"] = key
         control["CODES"] = codes
-        raw_bytes = decompress(dataset.raw_gzip)
-        parsed = parse_prn(raw_bytes, control)
-
-        missing_counts = missing_per_item(parsed, codes=codes, extra_missing=extra_missing)
-        summary["missing_per_item"] = missing_counts
-        summary["total_missing"] = sum(missing_counts)
-        summary["all_missing_persons_count"] = count_all_missing_persons(
-            parsed, codes=codes, extra_missing=extra_missing
-        )
-        summary["control"] = control
-
         final_mapping = {"key": key, "codes": codes}
         if extra_missing:
             final_mapping["extra_missing"] = extra_missing
 
         try:
+            parsed = parse_prn(decompress(dataset.raw_gzip), control)
+            missing_counts = missing_per_item(parsed, codes=codes, extra_missing=extra_missing)
+            summary["missing_per_item"] = missing_counts
+            summary["total_missing"] = sum(missing_counts)
+            summary["all_missing_persons_count"] = count_all_missing_persons(
+                parsed, codes=codes, extra_missing=extra_missing
+            )
+            summary["control"] = control
             item_labels = (
                 json.loads(dataset.item_labels_json)
                 if dataset.item_labels_json
@@ -672,8 +713,9 @@ async def post_dataset_commit(id: int, request: Request, db: Session = Depends(g
                 mapping=final_mapping,
                 control=control,
             )
-        except AnalysisError as exc:
-            context = _build_dataset_context(request, user, dataset, error=str(exc))
+        except (AnalysisError, StorageError, ValueError) as exc:
+            error_msg = str(exc) if isinstance(exc, AnalysisError) else _format_error(exc)
+            context = _build_dataset_context(request, user, dataset, error=error_msg)
             context["key"] = key
             context["codes"] = codes
             context["extra_missing"] = extra_missing

@@ -37,7 +37,7 @@ from app.parsers import (
     parse_xlsx,
 )
 from app.security import now_epoch
-from app.storage import decompress
+from app.storage import decompress, StorageError
 from raschlab.cli import run_analyze
 
 logger = logging.getLogger("app.analysis")
@@ -73,6 +73,9 @@ PICK_DELETE_LIST_NAMES = {"pdfile": "peserta-dipilih.txt", "idfile": "butir-dipi
 ANCHOR_MAX_BYTES = 64 * 1024
 ANCHOR_MAX_LINES = 5000
 PICK_ANCHOR_NAME = "jangkar-dipilih.txt"
+
+# Every matrix row is padded to the longest person label, so the product is what costs memory.
+MAX_LABEL_CHARS = 32 * 1024 * 1024
 
 PARAMS_DEFAULT = {
     "misfit": MISFIT_THRESHOLD_DEFAULT,
@@ -268,6 +271,9 @@ class AnalysisError(Exception):
     """User-facing analysis exception with Indonesian error copy."""
 
 
+USUAL_CODES = frozenset("ABCDEabcde12345")
+
+
 def validate_control_directives(control: dict, n_items: int, container_codes: str) -> dict:
     """Narrow and check the honoured .CON directives, raising AnalysisError on a value the engine cannot use.
 
@@ -295,6 +301,10 @@ def validate_control_directives(control: dict, n_items: int, container_codes: st
             )
 
     key = honoured.get("KEY1")
+    if key is not None and "CODES" not in honoured:
+        # Without CODES the alphabet is only what the respondents used. A usual answer code that nobody
+        # chose is a hard item; any other letter is still a typing mistake.
+        codes += "".join(sorted((set(key) & USUAL_CODES) - set(codes)))
     if key is not None:
         if len(key) != n_items:
             raise AnalysisError(
@@ -398,6 +408,22 @@ def build_matrix_gzip(
             ctrl_codes = ""
             if control and isinstance(control, dict):
                 ctrl_codes = str(control.get("CODES") or control.get("codes") or "").strip()
+            alphabet = response_tokens | set(answer_key)
+            folds_case = not ctrl_codes and len({t.upper() for t in alphabet}) < len(alphabet)
+            if folds_case:
+                # "a" and "A" are one answer; left apart, every lowercase answer scores as wrong.
+                answer_key = answer_key.upper()
+                rows = [
+                    [t.upper() if (t := str(c or "").strip()) in response_tokens else "" for c in row]
+                    for row in rows
+                ]
+                response_tokens = {t.upper() for t in response_tokens}
+            foreign = sorted(t for t in response_tokens if len(t) == 1 and not t.isascii())
+            if foreign:
+                raise AnalysisError(
+                    f"Kode respon '{', '.join(foreign)}' tidak bisa dipakai bersama kunci jawaban. "
+                    "Ganti dengan satu huruf atau angka biasa di berkas Anda."
+                )
             effective = ctrl_codes if ctrl_codes else ("".join(sorted(response_tokens)) or "A")
             invalid = sorted(t for t in response_tokens if len(t) != 1 or t not in effective)
             if invalid:
@@ -535,12 +561,18 @@ def build_matrix_gzip(
     labels: list[str] = []
     for i in range(n_persons):
         p_label = person_labels[i] if i < len(person_labels) else ""
-        p_str = str(p_label).strip() if p_label is not None else ""
+        # A line break inside a name would add a row to the matrix and shift everyone below it.
+        p_str = " ".join(str(p_label).splitlines()).strip() if p_label is not None else ""
         if not p_str:
             p_str = f"P{i+1:04d}"
         labels.append(p_str)
 
     namlen = max(1, max(len(l) for l in labels)) if labels else 1
+    if namlen * n_persons > MAX_LABEL_CHARS:
+        raise AnalysisError(
+            f"Kolom identitas peserta terlalu panjang (sampai {namlen} karakter). "
+            "Pakai nomor atau nama singkat, lalu unggah ulang berkasnya."
+        )
 
     prn_lines = [
         labels[i].ljust(namlen) + encoded_rows[i]
@@ -699,6 +731,16 @@ def write_inputs(
     return os.path.abspath(con_path), os.path.abspath(data_path)
 
 
+def reject_changed_reading(dataset: Dataset, parsed: Any) -> None:
+    """Refuse a file the current reader splits differently from the columns stored at upload."""
+    stored = json.loads(dataset.item_labels_json) if dataset.item_labels_json else parsed.item_labels
+    if stored != parsed.item_labels or len(parsed.rows) != dataset.n_persons:
+        raise AnalysisError(
+            "Pembaca berkas sudah diperbarui sejak berkas ini diunggah. "
+            "Buang berkas ini, lalu unggah ulang."
+        )
+
+
 def ensure_matrix(db: Session, dataset: Dataset) -> bytes:
     """Return precomputed matrix_gzip or lazily backfill legacy pre-F3 datasets."""
     if dataset.matrix_gzip is not None and len(dataset.matrix_gzip) > 0:
@@ -709,7 +751,11 @@ def ensure_matrix(db: Session, dataset: Dataset) -> bytes:
     mapping = json.loads(dataset.mapping_json) if dataset.mapping_json else {}
 
     if dataset.kind == "delimited":
-        parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
+        try:
+            parsed = parse_xlsx(raw_bytes) if dataset.format == "xlsx" else parse_delimited(raw_bytes)
+        except (StorageError, ValueError) as exc:
+            raise AnalysisError(f"Berkas lama ini tidak bisa dibaca ulang. {exc}") from exc
+        reject_changed_reading(dataset, parsed)
         item_labels = (
             json.loads(dataset.item_labels_json)
             if dataset.item_labels_json
