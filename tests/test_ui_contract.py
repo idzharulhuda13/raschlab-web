@@ -73,7 +73,8 @@ def test_no_style_blocks_in_any_template():
     page_templates = list(templates_dir.glob("*.html"))
     # 18 (16 Oct 2026, measured on this tree): about.html, pricing.html and changelog.html arrived with the
     # product-pages commit, and verify.html came with the scanner-proof verification change; the pin was still 14.
-    assert len(page_templates) == 18, f"Expected 18 page templates directly under app/templates, found {len(page_templates)}"
+    # 19 (24 Dec 2026): summary_unavailable.html, the reason page of the PDF summary route.
+    assert len(page_templates) == 19, f"Expected 19 page templates directly under app/templates, found {len(page_templates)}"
     for html_file in page_templates:
         content = html_file.read_text()
         assert 'style="' not in content, f'style=" attribute found in page template {html_file}'
