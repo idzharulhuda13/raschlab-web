@@ -481,3 +481,6 @@ def test_tabs_and_reload_work_after_the_share_button(client: TestClient, full, p
     assert tab.status_code == 200
     assert tab.text == client.get(f"/analyses/{analysis_id}/explore?{query}").text
     assert client.get(f"/analyses/{analysis_id}/share").status_code == 200
+    assert client.get(f"/analyses/{analysis_id + 1}/share", follow_redirects=False).status_code == 404
+    client.cookies.clear()
+    assert client.get(f"/analyses/{analysis_id}/share", follow_redirects=False).status_code == 404
